@@ -10,6 +10,7 @@ import stat
 import sys
 import tempfile
 import brain_lock
+from context_intake import checked_path, regular_file, read_snapshot
 
 
 ARCHIVE_MARKER = b"<!-- context-weekly: generated v1 -->\n"
@@ -20,6 +21,7 @@ LINK_START = b"<!-- context-weekly-link:start -->"
 LINK_END = b"<!-- context-weekly-link:end -->"
 INTAKE_MARKER = b"<!-- generated-context-intake-v1 -->"
 GENERATED_ARCHIVE_LIMIT = 1024 * 1024
+MAX_RECORD_ENTRIES = 4096
 TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 HASH = re.compile(r"^[0-9a-f]{64}$")
 CLASSIFICATIONS = ("work", "personal", "unsorted")
@@ -31,22 +33,11 @@ def fail(message):
 
 
 def regular(path, label):
-    try:
-        info = path.lstat()
-    except OSError:
-        fail(label + " unavailable")
-    if path.is_symlink() or not stat.S_ISREG(info.st_mode):
-        fail(label + " is not a regular file")
-    return info
+    return regular_file(path)
 
 
 def directory(path, label):
-    try:
-        info = path.lstat()
-    except OSError:
-        fail(label + " unavailable")
-    if path.is_symlink() or not stat.S_ISDIR(info.st_mode):
-        fail(label + " is not a directory")
+    checked_path(path, directory=True)
 
 
 def week_bounds(week):
@@ -60,15 +51,7 @@ def week_bounds(week):
 
 
 def read_bytes(path, label, limit=16384):
-    info = regular(path, label)
-    if info.st_size > limit:
-        fail(label + " exceeds limit")
-    try:
-        data = path.read_bytes()
-    except OSError:
-        fail(label + " unreadable")
-    regular(path, label)
-    return data
+    return read_snapshot(path, limit)
 
 
 def source_record(path):
@@ -124,8 +107,14 @@ def selected_records(vault, week):
     if not os.path.lexists(records):
         return []
     directory(records, "source records")
-    selected = []
-    for path in sorted(records.glob("*.md")):
+    selected, paths = [], []
+    with os.scandir(records) as entries:
+        for count, entry in enumerate(entries, 1):
+            if count > MAX_RECORD_ENTRIES:
+                fail("source records directory exceeds limit")
+            if entry.name.endswith('.md'):
+                paths.append(Path(entry.path))
+    for path in sorted(paths):
         record = source_record(path)
         if start <= record["date"] <= end:
             selected.append(record)
@@ -217,7 +206,11 @@ def generated_archive(path, marker=ARCHIVE_MARKER, label="weekly archive"):
 
 
 def write_generated(path, expected, data, marker=ARCHIVE_MARKER, label="weekly archive"):
+    if len(data) > GENERATED_ARCHIVE_LIMIT:
+        fail(label + " exceeds limit")
+    checked_path(path.parent, directory=True, missing=True)
     path.parent.mkdir(parents=True, exist_ok=True)
+    checked_path(path.parent, directory=True)
     if expected is None:
         try:
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -270,6 +263,8 @@ def note_update(vault, week, note):
 
 
 def write_note(path, original, updated):
+    if len(updated) > 131072:
+        fail("weekly note exceeds limit")
     if updated == original:
         return
     info = regular(path, "weekly note")
@@ -295,8 +290,18 @@ def publish(vault_path, week, note=None):
     curated = curated_summary(vault, week)
     overview = automatic_overview(vault, week)
     note_plan = note_update(vault, week, Path(note)) if note is not None else None
-    write_generated(archive, expected_archive, archive_text(week, records, curated, overview))
-    write_generated(sessions, expected_sessions, sessions_text(week, records), SESSIONS_MARKER, "weekly sessions archive")
+    # Validate every parent before the first write, including paths whose leaf
+    # does not exist. A non-symlink leaf says nothing about its ancestors.
+    for path in (archive, sessions):
+        checked_path(path.parent, directory=True, missing=True)
+    archive_data = archive_text(week, records, curated, overview)
+    sessions_data = sessions_text(week, records)
+    if max(len(archive_data), len(sessions_data)) > GENERATED_ARCHIVE_LIMIT:
+        fail("weekly archive exceeds limit")
+    if note_plan is not None and len(note_plan[2]) > 131072:
+        fail("weekly note exceeds limit")
+    write_generated(archive, expected_archive, archive_data)
+    write_generated(sessions, expected_sessions, sessions_data, SESSIONS_MARKER, "weekly sessions archive")
     if note_plan is not None:
         write_note(*note_plan)
     return {"week": week, "records": len(records), "linked": note_plan is not None}
