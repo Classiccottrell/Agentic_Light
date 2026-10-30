@@ -11,23 +11,25 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from gate_runner import run as run_contained
+from gate_metadata import package
+
+def execute(argv, target):
+    status, output = run_contained(argv, target)
+    print(output, end="")
+    return status
+
 
 MANUAL_REF = "skills/wcag-audit/references/running-axe.md (in the Agentic Light workspace)"
 
 
 def extract_script(key, package_json_path):
-    try:
-        data = json.loads(package_json_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ""
+    data = package(package_json_path)
     return (data.get("scripts") or {}).get(key) or ""
 
 
 def has_dep(name, package_json_path):
-    try:
-        data = json.loads(package_json_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return False
+    data = package(package_json_path)
     deps = dict(data.get("dependencies") or {})
     deps.update(data.get("devDependencies") or {})
     return name in deps
@@ -59,12 +61,12 @@ def main():
         if npm is None:
             print(f"[axe_gate] FAIL — scripts.{a11y_key} is defined but npm was not found on PATH")
             return 1
-        proc = subprocess.run([npm, "run", a11y_key], cwd=str(target), encoding="utf-8")
-        if proc.returncode == 0:
+        status = execute([npm, "run", a11y_key], target)
+        if status == 0:
             print("[axe_gate] PASS (automated checks catch roughly a third of WCAG AA failures — not a conformance claim)")
             return 0
-        print(f"[axe_gate] FAIL — {a11y_key} script exited {proc.returncode}")
-        return proc.returncode
+        print(f"[axe_gate] FAIL — {a11y_key} script exited {status}")
+        return status
 
     if a11y_dep:
         # @axe-core/cli and pa11y need a URL to scan; @axe-core/playwright is
@@ -73,11 +75,11 @@ def main():
         # doesn't guess.
         print(f"[axe_gate] WARN — {a11y_dep} is listed in package.json but there is no scripts.test:a11y or scripts.a11y to run it; no automated accessibility check ran.")
         print(f"[axe_gate]   Add a test:a11y script that starts/targets the app and runs {a11y_dep}, or see {MANUAL_REF} for the manual path. Skipping.")
-        return 0
+        return 77
 
     print("[axe_gate] WARN — no automated accessibility check ran: no scripts.test:a11y/a11y and no @axe-core/cli, @axe-core/playwright, or pa11y dependency found.")
     print(f"[axe_gate]   See {MANUAL_REF} for the manual path. Skipping.")
-    return 0
+    return 77
 
 
 if __name__ == "__main__":

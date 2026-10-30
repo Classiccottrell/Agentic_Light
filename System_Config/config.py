@@ -136,7 +136,7 @@ def resolve_agent_provider():
 
 def looks_like_secret(source, shaped_only=True):
     """Scan `source` (a Path/str filename, or an iterable of text lines) for
-    common credential shapes. Returns a list of "N:line" matches (1-indexed,
+    common credential shapes. Returns a list of redacted rule/line metadata (1-indexed,
     mirrors `grep -n`). Tight, repo-specific pattern set — not a general
     secret scanner.
 
@@ -183,40 +183,70 @@ def looks_like_secret(source, shaped_only=True):
     hits = []
     for i, raw_line in enumerate(lines, start=1):
         line = raw_line.rstrip("\n")
-        if shaped_re.search(line):
-            hits.append(f"{i}:{line}")
+        if shaped_re.search(line) or re.search(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----|[a-z][a-z0-9+.-]*://[^\s:/]+:[^\s@]+@", line):
+            hits.append({"line": i, "rule": "credential-shape", "redacted": True})
             continue
         if not shaped_only and key_secret_re.search(line) and not placeholder_re.search(line) and not schema_field_re.search(line):
-            hits.append(f"{i}:{line}")
+            hits.append({"line": i, "rule": "secret-assignment", "redacted": True})
     return hits
+
+
+class CleanupIncomplete(RuntimeError):
+    """Provider descendants could still be active; normal guard release is unsafe."""
+
+
+_PROCESS_CLEANUP_FAILURE = None
+
+
+def process_cleanup_failed():
+    return _PROCESS_CLEANUP_FAILURE is not None
+
+
+def mark_process_cleanup_failed(reason):
+    global _PROCESS_CLEANUP_FAILURE
+    _PROCESS_CLEANUP_FAILURE = str(reason)
+    print("ERROR: provider process cleanup incomplete; retaining source protection and held writer locks. "
+          "Stop all writers and inspect remaining processes before deliberate recovery.", file=sys.stderr)
+
+
+def require_clean_process_state():
+    if process_cleanup_failed():
+        raise CleanupIncomplete("provider cleanup remains unconfirmed; further work refused")
+
+
+def brain_writer_lock():
+    """One lock for every cooperating weekly-note/brain writer."""
+    return LOG_DIR / "brain-writer.lock"
 
 
 @contextlib.contextmanager
 def acquire_lock(lock_dir, max_age=3600):
-    """Atomic mkdir lock. A lock older than max_age seconds is assumed
-    abandoned and reclaimed once (the reclaim mkdir is still atomic, so a
-    genuine concurrent holder always wins the race). Yields True (lock held —
-    caller must still let the `with` block exit to release it) or False
-    (still held by a live run)."""
+    """Fail-closed mkdir lock: existing locks are never age-reclaimed.
+
+    max_age remains accepted for caller compatibility but grants no recovery
+    authority. Quiesce all writers before deliberate abandoned-lock recovery.
+    Yields True when acquired or False while any lock already exists.
+    """
+    require_clean_process_state()
     lock_dir = Path(lock_dir)
     try:
-        lock_dir.mkdir()
+        lock_dir.mkdir(mode=0o700)
     except FileExistsError:
-        age = time.time() - lock_dir.stat().st_mtime
-        if age > max_age:
-            print(f"acquire_lock: reclaiming stale lock ({age:.0f}s old, >{max_age}s): {lock_dir}", file=sys.stderr)
-            lock_dir.rmdir()
-            lock_dir.mkdir()
-        else:
-            yield False
-            return
+        yield False
+        return
+    identity = lock_dir.stat()
     try:
         yield True
     finally:
-        try:
-            lock_dir.rmdir()
-        except OSError:
-            pass
+        if process_cleanup_failed():
+            print(f"ERROR: retaining lock after incomplete provider cleanup: {lock_dir}", file=sys.stderr)
+        else:
+            try:
+                current = lock_dir.lstat()
+                if (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino):
+                    lock_dir.rmdir()
+            except OSError:
+                pass
 
 
 def date_offset(base, days, fmt):

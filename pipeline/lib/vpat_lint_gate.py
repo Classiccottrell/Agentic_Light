@@ -123,7 +123,7 @@ def main():
 
     if not draft_path.is_file():
         print(f"[vpat_lint_gate] WARN — no VPAT draft found at {draft_rel} (override with VPAT_DRAFT_PATH); see {manual_ref}. Skipping.")
-        return 0
+        return 77
 
     try:
         lint(draft_path)

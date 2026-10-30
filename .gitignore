@@ -19,3 +19,9 @@ pipeline/logs/*.log
 # Semantic/search caches (rebuildable — Markdown remains the source of truth)
 brain/wiki/.memoryfield.sqlite3*
 brain/index/
+
+# Runtime approval/transaction evidence may contain private note snapshots.
+System_Config/logs/*
+!System_Config/logs/.gitkeep
+pipeline/logs/*
+!pipeline/logs/.gitkeep

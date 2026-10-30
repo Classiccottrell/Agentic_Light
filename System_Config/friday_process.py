@@ -21,6 +21,9 @@ from datetime import date
 from pathlib import Path
 
 import config
+import ingest_proposal as transaction
+import safe_log
+import json
 
 SENTINEL = "<!-- WEEKLY-INDEX-INSERT -->"
 _HEADING_RE = re.compile(r'^## (Agent|Claude) Sessions\s*$')
@@ -108,10 +111,7 @@ def run(week_tag_arg, dry_run, log):
         log(f"no weekly note for {week_tag} at {note_abs} — nothing to process; exiting")
         return 0
 
-    note_text = note_abs.read_text(encoding="utf-8")
-    if f"{today}: Friday close-out" in note_text:
-        log(f"already closed out for {today} — nothing to do; exiting")
-        return 0
+    note_text = transaction.snapshot(config.WORKSPACE, note_abs)["text"]
 
     if dry_run:
         print(f"── DRY RUN — would process weekly_logs/{year}/{week_tag}.md ──")
@@ -120,43 +120,55 @@ def run(week_tag_arg, dry_run, log):
         log("dry run")
         return 0
 
-    lock_dir = config.LOG_DIR / "friday_process.lock"
+    config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    lock_dir = config.brain_writer_lock()
     with config.acquire_lock(lock_dir, max_age=600) as held:
         if not held:
             log(f"another friday_process holds {lock_dir} — skipping")
             return 0
 
-        closeout = f"- {today}: Friday close-out — week closed out"
+        # Read again only after acquiring the shared writer lock: a session
+        # append or ingestion may have changed the note since the preview.
+        if not note_abs.is_file():
+            log(f"weekly note disappeared at {note_abs} — skipping")
+            return 0
+        journal = config.LOG_DIR / "friday-transaction.json"
         try:
-            _atomic_write(note_abs, stamp_closeout(note_text, closeout))
-            log(f"close-out stamped into {week_tag}.md")
-        except OSError:
-            log(f"WARNING: failed to stamp close-out into {week_tag}.md")
-
-        summary = f"Week closed out {today}."
-        if master.is_file():
-            master_text = master.read_text(encoding="utf-8")
+            prior = transaction.snapshot(config.WORKSPACE, journal)
+            if prior and json.loads(prior["text"]).get("state") != "complete":
+                raise ValueError("incomplete Friday transaction requires deliberate recovery")
+            before_note = transaction.snapshot(config.WORKSPACE, note_abs)
+            before_master = transaction.snapshot(config.WORKSPACE, master)
+            if before_master is None:
+                raise ValueError("Master Note is required before close-out")
+            note_text, master_text = before_note["text"], before_master["text"]
+            summary = f"Week closed out {today}."
+            new_master, hit = rewrite_master_row(master_text, f"[[{week_tag}]]", summary)
             pre_rows = len(re.findall(r'^\| \[\[', master_text, re.MULTILINE))
-            config.LOG_DIR.mkdir(parents=True, exist_ok=True)
-            backup = config.LOG_DIR / f"master.{int(time.time())}.bak"
-            with open(backup, "w", encoding="utf-8", newline="\n") as f:
-                f.write(master_text)
-
-            new_master_text, hit = rewrite_master_row(master_text, f"[[{week_tag}]]", summary)
-            if not hit:
-                log(f"WARNING: no Master Note row matched [[{week_tag}]] — summary not written; backup at {backup}")
-            else:
-                post_rows = len(re.findall(r'^\| \[\[', new_master_text, re.MULTILINE))
-                if SENTINEL not in new_master_text or post_rows != pre_rows:
-                    log(f"VALIDATION FAILED — sentinel missing or row count {pre_rows}->{post_rows}; "
-                        f"Master Note left unchanged (backup {backup})")
-                else:
-                    _atomic_write(master, new_master_text)
-                    backup.unlink()
-                    log(f"Master Note summary written for {week_tag}")
-        else:
-            log(f"WARNING: Master Note not found at {master} — summary not written")
-
+            post_rows = len(re.findall(r'^\| \[\[', new_master, re.MULTILINE))
+            if not hit or SENTINEL not in new_master or post_rows != pre_rows:
+                raise ValueError("Master Note required row/sentinel validation failed")
+            if f"{today}: Friday close-out" in note_text and summary in master_text:
+                log(f"already closed out for {today} — verified both outputs; exiting")
+                return 0
+            closeout = f"- {today}: Friday close-out — week closed out"
+            new_note = note_text if f"{today}: Friday close-out" in note_text else stamp_closeout(note_text, closeout)
+            paths, originals, outputs = [master, note_abs], [before_master, before_note], [new_master, new_note]
+            record = {"version": 1, "state": "started", "source": note_abs.relative_to(config.WORKSPACE).as_posix(),
+                      "source_sha256": transaction.digest(note_text),
+                      "files": [{"path": path.relative_to(config.WORKSPACE).as_posix(), "original": original,
+                                 "expected_sha256": transaction.digest(text)} for path, original, text in zip(paths, originals, outputs)]}
+            started = transaction.bounded(json.dumps(record, sort_keys=True))
+            completed = transaction.bounded(json.dumps({**record, "state": "complete"}, sort_keys=True))
+            for text in outputs:
+                transaction.bounded(text)
+            transaction.replace(config.WORKSPACE, journal, started, prior)
+            for path, original, text in zip(paths, originals, outputs):
+                transaction.replace(config.WORKSPACE, path, text, original)
+            transaction.replace(config.WORKSPACE, journal, completed, transaction.snapshot(config.WORKSPACE, journal))
+        except (OSError, ValueError, UnicodeError) as exc:
+            log("FAILED: Friday required outputs incomplete (" + type(exc).__name__ + "); inspect retained transaction")
+            return 1
         log(f"friday_process done — {week_tag} closed out OK")
         return 0
 
@@ -206,7 +218,8 @@ def self_test():
         syscfg.mkdir()
         (ws / "brain" / "weekly_logs" / "2026").mkdir(parents=True)
         shutil.copy(Path(__file__), syscfg / "friday_process.py")
-        shutil.copy(Path(__file__).parent / "config.py", syscfg / "config.py")
+        for name in ("config.py", "ingest_proposal.py", "context_validate.py", "safe_log.py"):
+            shutil.copy(Path(__file__).parent / name, syscfg / name)
 
         note = ws / "brain" / "weekly_logs" / "2026" / "2026-W10.md"
         note.write_text("# W10 2026\n---\n\n## Agent Sessions\n> auto\n\n---\n", encoding="utf-8")
@@ -277,17 +290,23 @@ def main():
     if args.self_test:
         return self_test()
 
+    dry_run = args.dry_run or os.environ.get("DRY_RUN", "0") == "1"
+    if dry_run:
+        return run(args.week_tag, True, print)
+
     config.LOG_DIR.mkdir(parents=True, exist_ok=True)
     log_path = config.LOG_DIR / "friday_process.log"
+    try:
+        with safe_log.open_log(log_path, "a") as output:
+            def log(msg):
+                ts = time.strftime("%Y-%m-%d %H:%M:%S")
+                output.write(f"[{ts}] {msg}\n")
 
-    def log(msg):
-        ts = time.strftime("%Y-%m-%d %H:%M:%S")
-        with open(log_path, "a", encoding="utf-8", newline="\n") as f:
-            f.write(f"[{ts}] {msg}\n")
-
-    log("friday_process start")
-    dry_run = args.dry_run or os.environ.get("DRY_RUN", "0") == "1"
-    return run(args.week_tag, dry_run, log)
+            log("friday_process start")
+            return run(args.week_tag, False, log)
+    except safe_log.LogSafetyError:
+        print("friday_process: unsafe or full log refused; inspect the log before retrying", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

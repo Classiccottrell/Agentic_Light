@@ -147,7 +147,7 @@ def main():
     reset_calls()
     ra.run_agent("claude prompt")
     check("claude with model",
-          calls_has_line("claude:-p claude prompt --model claude-test --allowedTools Read,Write,Edit,Glob,Grep "
+          calls_has_line("claude:-p claude prompt --model claude-test --restricted --tools Read,Write,Edit,Glob,Grep --strict-mcp-config --mcp-config {\"mcpServers\":{}} --disable-slash-commands --no-chrome --allowedTools Read,Write,Edit,Glob,Grep "
                           "--disallowedTools Bash,KillShell,Task,WebFetch,WebSearch,NotebookEdit "
                           "--permission-mode acceptEdits --max-budget-usd 2.00"),
           CALLS.read_text(encoding="utf-8") if CALLS.exists() else "<no calls file>")

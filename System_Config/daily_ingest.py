@@ -13,6 +13,7 @@ Usage: python3 System_Config/daily_ingest.py
        python3 System_Config/daily_ingest.py --dry-run   (or DRY_RUN=1)
 """
 import argparse
+import contextlib
 import hashlib
 import os
 import stat
@@ -24,6 +25,9 @@ from datetime import date
 from pathlib import Path
 
 import config
+import safe_log
+import ingest_proposal
+from context_validate import read_context_text, safe_context_path
 
 # daily_ingest's OWN defaults (180s / $1.00) differ from run_agent.py's
 # (300s / $2.00) — run_agent captures MAX_SECONDS/MAX_BUDGET from
@@ -33,6 +37,7 @@ import config
 os.environ.setdefault("MAX_SECONDS", "180")
 os.environ.setdefault("MAX_BUDGET", "1.00")
 
+import recovery
 import run_agent as ra  # noqa: E402
 
 MAX_CLIPS_PER_RUN = int(os.environ.get("MAX_CLIPS_PER_RUN", "10"))
@@ -56,31 +61,154 @@ def _atomic_write(path, text):
         raise
 
 
-def find_candidate_clips(raw_dir):
+def has_descriptor_chmod():
+    return hasattr(os, "fchmod")
+
+
+def _source_chmod(path, fd, info, mode):
+    if has_descriptor_chmod():
+        os.fchmod(fd, mode)
+        return
+    # Windows does not expose fchmod. Preserve portable behavior with an
+    # identity-checked path update; this remains a best-effort backstop.
+    current = path.lstat()
+    if (not stat.S_ISREG(current.st_mode) or current.st_nlink != 1
+            or (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino)):
+        raise ValueError("source changed before permission update")
+    os.chmod(path, mode)
+
+
+@contextlib.contextmanager
+def protected_sources(paths, root, journal_root=None):
+    """Best-effort mode backstop; same-user edits and process death remain possible."""
+    opened = []
+    changed = []
+    cleanup_errors = []
+    mode_record = None
+    try:
+        # Preflight every source before mutating any mode; keep descriptors
+        # open so chmod cannot follow a replaced path or symlink.
+        for path in paths:
+            path = safe_context_path(root, path)
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            info = os.fstat(fd)
+            opened.append((path, fd, info))
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("unsafe source file refused")
+        if journal_root is not None:
+            mode_record = recovery.prepare_modes(journal_root, [item[0] for item in opened])
+            for (_path, _fd, info), entry in zip(opened, mode_record["sources"]):
+                identity = entry["identity"]
+                if (info.st_dev, info.st_ino, stat.S_IMODE(info.st_mode)) != (identity["device"], identity["inode"], identity["mode"]):
+                    raise ValueError("source changed before durable permission protection")
+        for item in opened:
+            path, fd, info = item
+            _source_chmod(path, fd, info, stat.S_IMODE(info.st_mode) & ~0o222)
+            changed.append(item)
+        yield
+    finally:
+        # Attempt every rollback even when one fails. A replacement at the
+        # original path must not inherit the old source's permission mode.
+        restore = [] if config.process_cleanup_failed() else changed
+        for path, fd, info in restore:
+            try:
+                current = path.lstat()
+                if (stat.S_ISREG(current.st_mode) and current.st_nlink == 1
+                        and (current.st_dev, current.st_ino) == (info.st_dev, info.st_ino)):
+                    _source_chmod(path, fd, info, stat.S_IMODE(info.st_mode))
+            except (OSError, ValueError) as exc:
+                cleanup_errors.append(exc)
+        for _path, fd, _info in opened:
+            os.close(fd)
+        if mode_record is not None and not cleanup_errors and not config.process_cleanup_failed():
+            recovery.finish_modes(journal_root, mode_record)
+        if cleanup_errors:
+            raise OSError("source permission restoration incomplete") from cleanup_errors[0]
+
+
+MAX_CLIP_BYTES = 2 * 1024 * 1024
+
+
+def hash_clip(path, root):
+    """Hash a bounded regular source without following aliases or blocking on pipes."""
+    path = safe_context_path(root, path)
+    before = path.lstat()
+    if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+            or before.st_size > MAX_CLIP_BYTES):
+        raise ValueError("unsafe or oversized raw clip refused")
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+             | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        if (not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1
+                or (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino)):
+            raise ValueError("raw clip changed during open")
+        digest = hashlib.sha256()
+        total = 0
+        while True:
+            chunk = handle.read(min(65536, MAX_CLIP_BYTES + 1 - total))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_CLIP_BYTES:
+                raise ValueError("raw clip exceeds input limit")
+            digest.update(chunk)
+        after = os.fstat(handle.fileno())
+        safe_context_path(root, path)
+        current = path.lstat()
+        if ((opened.st_size, opened.st_mtime_ns) != (after.st_size, after.st_mtime_ns)
+                or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)
+                or current.st_nlink != 1):
+            raise ValueError("raw clip changed during hashing")
+    return digest.hexdigest()
+
+
+def find_candidate_clips(raw_dir, workspace=None):
     """raw/YYYY/Wnn label/*.md — exactly depth 3 under raw/ (mindepth 3
     maxdepth 3 in the original find). Sorted for determinism — bash's
     plain `find` had arbitrary filesystem order; dedup/quarantine logic
     below doesn't depend on order, so this is a harmless, testable
     improvement, not a parity break."""
+    try:
+        safe_context_path(workspace or config.WORKSPACE, raw_dir)
+    except (OSError, ValueError):
+        return []
     if not raw_dir.is_dir():
         return []
-    return sorted(
-        (p for p in raw_dir.rglob("*.md") if p.is_file() and len(p.relative_to(raw_dir).parts) == 3),
-        key=str,
-    )
+    found = []
+    for path in raw_dir.rglob("*.md"):
+        if len(path.relative_to(raw_dir).parts) != 3:
+            continue
+        try:
+            safe_context_path(raw_dir, path)
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                found.append(path)
+        except (OSError, ValueError):
+            continue
+    return sorted(found, key=str)
 
 
 def count_deep_files(raw_dir):
     """.md files nested deeper than raw/YYYY/Wnn label/ (depth 4+)."""
+    try:
+        safe_context_path(config.WORKSPACE, raw_dir)
+    except (OSError, ValueError):
+        return 0
     if not raw_dir.is_dir():
         return 0
     return sum(1 for p in raw_dir.rglob("*.md") if p.is_file() and len(p.relative_to(raw_dir).parts) >= 4)
 
 
+def _state_lines(path):
+    """Use the same bounded, owned, no-alias snapshot in planning and apply."""
+    before = ingest_proposal.snapshot(config.WORKSPACE, path)
+    return (before["text"] if before else "").splitlines()
+
+
 def manifest_name_seen(manifest_path, rel):
-    if not manifest_path.is_file():
-        return False
-    for line in manifest_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in _state_lines(manifest_path):
         fields = line.split("\t")
         if fields and fields[-1] == rel:
             return True
@@ -88,9 +216,7 @@ def manifest_name_seen(manifest_path, rel):
 
 
 def manifest_hash_seen(manifest_path, h):
-    if not manifest_path.is_file():
-        return False
-    for line in manifest_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in _state_lines(manifest_path):
         fields = line.split("\t")
         if len(fields) >= 2 and fields[0] == h:
             return True
@@ -98,14 +224,13 @@ def manifest_hash_seen(manifest_path, h):
 
 
 def manifest_append(manifest_path, h, rel):
-    with open(manifest_path, "a", encoding="utf-8", newline="\n") as f:
-        f.write(f"{h}\t{rel}\n")
+    before = ingest_proposal.snapshot(config.WORKSPACE, manifest_path)
+    text = before["text"] if before else ""
+    ingest_proposal.replace(config.WORKSPACE, manifest_path, text + f"{h}\t{rel}\n", before)
 
 
 def fail_attempts_of(fail_path, rel):
-    if not fail_path.is_file():
-        return 0
-    for line in fail_path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in _state_lines(fail_path):
         fields = line.split("\t")
         if len(fields) >= 2 and fields[1] == rel:
             try:
@@ -116,16 +241,16 @@ def fail_attempts_of(fail_path, rel):
 
 
 def _fail_rewrite(fail_path, rel, new_line):
+    before = ingest_proposal.snapshot(config.WORKSPACE, fail_path)
     lines = []
-    if fail_path.is_file():
-        for line in fail_path.read_text(encoding="utf-8", errors="replace").splitlines():
-            fields = line.split("\t")
-            if len(fields) >= 2 and fields[1] == rel:
-                continue
-            lines.append(line)
+    for line in (before["text"] if before else "").splitlines():
+        fields = line.split("\t")
+        if len(fields) >= 2 and fields[1] == rel:
+            continue
+        lines.append(line)
     if new_line is not None:
         lines.append(new_line)
-    _atomic_write(fail_path, ("\n".join(lines) + "\n") if lines else "")
+    ingest_proposal.replace(config.WORKSPACE, fail_path, ("\n".join(lines) + "\n") if lines else "", before)
 
 
 def fail_bump(fail_path, rel):
@@ -134,80 +259,25 @@ def fail_bump(fail_path, rel):
 
 
 def fail_clear(fail_path, rel):
-    if fail_path.is_file():
+    if ingest_proposal.snapshot(config.WORKSPACE, fail_path) is not None:
         _fail_rewrite(fail_path, rel, None)
 
 
-def wiki_has_link(wiki_dir, needle):
-    if not wiki_dir.is_dir():
-        return False
+def safe_wiki_pages(root, wiki_dir):
+    try:
+        safe_context_path(root, wiki_dir)
+    except (OSError, ValueError):
+        return
     for p in sorted(wiki_dir.rglob("*.md"), key=str):
         try:
-            if needle in p.read_text(encoding="utf-8", errors="replace"):
-                return True
-        except OSError:
+            safe_context_path(root, p)
+            yield p, read_context_text(p)
+        except (OSError, ValueError, UnicodeError):
             continue
-    return False
 
 
-def curate_new_wiki_pages(root, src_link, log_path):
-    """After a successful ingest adds [[src_link]] to one or more wiki
-    pages, run context.py's `curate --apply` on each so cross-links get
-    suggested/applied. Subprocess, not import — context.py's own contract
-    is "log the output, a failed page never stops the ingest loop", the
-    opposite of route_skill/context_packet's clean importable functions.
-
-    daily_ingest.sh referenced "$ROOT" here with no matching definition
-    anywhere it sourced (config.sh only ever defined WORKSPACE) — under
-    bash's `set -u` this would abort the instant a real ingest ever
-    matched a wikilink, so curation was, in practice, dead code in
-    daily_ingest.sh. This port uses config.WORKSPACE (clearly the intended
-    value) and is the first version where curation actually runs; expect
-    it to be the first to write '## Related Context' sections and
-    brain/records/sessions/curation-*.md."""
-    wiki_dir = root / "brain" / "wiki"
-    needle = f"[[{src_link}]]"
-    pages = []
-    if wiki_dir.is_dir():
-        for p in sorted(wiki_dir.rglob("*.md"), key=str):
-            try:
-                if needle in p.read_text(encoding="utf-8", errors="replace"):
-                    pages.append(p)
-            except OSError:
-                continue
-    context_py = root / "System_Config" / "context.py"
-    for page in pages:
-        proc = subprocess.run(
-            [sys.executable, str(context_py), "--root", str(root), "curate", str(page), "--apply"],
-            capture_output=True, encoding="utf-8", env={**os.environ, "PYTHONUTF8": "1"},
-        )
-        with open(log_path, "a", encoding="utf-8", newline="\n") as f:
-            if proc.stdout:
-                f.write(proc.stdout)
-            if proc.stderr:
-                f.write(proc.stderr)
-        if proc.returncode != 0:
-            with open(log_path, "a", encoding="utf-8", newline="\n") as f:
-                f.write(f"[{_ts()}] WARN: curation failed for {page} — ingest remains recorded\n")
-
-
-def build_prompt(rel, src_link, weekly_note, year, week, today):
-    return (
-        "You are running headlessly to ingest ONE clip into the brain/ knowledge wiki.\n"
-        "First read CLAUDE.md for the wiki schema and conventions.\n\n"
-        f"Clip to process: raw/{rel}\n\n"
-        "Steps:\n"
-        f"1. Read raw/{rel}. Do NOT edit it — files in raw/ are immutable.\n"
-        "2. Identify the primary entity (project, person, technology, org, or concept) and create or update its page in wiki/ using the page format in CLAUDE.md.\n"
-        f"   - IDEMPOTENCY: first check whether the target wiki page already contains a link to [[{src_link}]]. If it does, this clip was already ingested — make NO changes and stop.\n"
-        f"   - If the page exists: APPEND new facts and add '- [[{src_link}]]' under its Sources section. Never rewrite or delete existing content.\n"
-        f"   - If new: create it with the exact frontmatter + sections, including the [[{src_link}]] link.\n"
-        "   - Cross-link aggressively to existing wiki pages with [[wikilinks]].\n"
-        "3. Update wiki/index.md to list any new wiki page and the new source (skip if already listed).\n"
-        f"4. Ensure {weekly_note} exists. If not, create it from weekly_logs/Weekly_Note_Template.md (WEEK_NUM={week}, YEAR={year}).\n"
-        f"5. Append exactly one line to its '## Agent Sessions' section (use '## Claude Sessions' instead if that's the heading already present in this note): '- {today}: ingested {rel} -> [[wiki/<page-slug>]]'.\n\n"
-        "Constraints: create-or-append only; never overwrite a page wholesale; never delete anything; stay within brain/."
-    )
+def wiki_has_link(wiki_dir, needle):
+    return any(needle in text for _path, text in safe_wiki_pages(config.WORKSPACE, wiki_dir))
 
 
 def run(dry_run=False, run_agent_fn=None):
@@ -215,12 +285,42 @@ def run(dry_run=False, run_agent_fn=None):
     --self-test can simulate agent outcomes without a real provider call or
     spending any budget."""
     run_agent_fn = run_agent_fn or ra.run_agent
+    # The workspace is the trust boundary; RAW itself must not become a
+    # trusted root by resolving an attacker-controlled directory symlink.
+    # Validate before ensure_current_week_raw_folder or any log/state write.
+    try:
+        brain = safe_context_path(config.WORKSPACE, config.BRAIN)
+        raw = safe_context_path(config.WORKSPACE, config.RAW)
+        raw.relative_to(brain)
+        safe_context_path(config.WORKSPACE, config.LOG_DIR)
+        # State must be preflighted before dry-run discovery or any log/folder
+        # write. Missing files are empty; aliases, invalid text, pipes and input
+        # floods are rejected by the same snapshot reader used for updates.
+        for state in (raw / ".ingested.log", raw / ".failed.log"):
+            ingest_proposal.snapshot(config.WORKSPACE, state)
+    except (OSError, ValueError, UnicodeError) as exc:
+        print(f"daily_ingest: unsafe configured path or ingest state ({type(exc).__name__})", file=sys.stderr)
+        return 1
+    if dry_run:
+        # Planning is strictly read-only, including absent state and duplicate content.
+        manifest = raw / ".ingested.log"
+        pending = []
+        for clip in find_candidate_clips(raw, config.WORKSPACE):
+            relative = clip.relative_to(raw).as_posix()
+            if not clip.name.startswith(("_", ".")) and not manifest_name_seen(manifest, relative):
+                digest = hash_clip(clip, config.WORKSPACE)
+                if not manifest_hash_seen(manifest, digest):
+                    pending.append(relative)
+        print(f"DRY RUN: {len(pending)} proposed clip(s)")
+        for relative in pending:
+            print(relative)
+        return 0
     log_dir = config.LOG_DIR
     log_dir.mkdir(parents=True, exist_ok=True)
     log_path = log_dir / "daily_ingest.log"
 
     def log(msg):
-        with open(log_path, "a", encoding="utf-8", newline="\n") as f:
+        with safe_log.open_log(log_path, "a") as f:
             f.write(f"[{_ts()}] {msg}\n")
 
     log(f"daily_ingest start (scanning: {config.RAW})")
@@ -230,14 +330,20 @@ def run(dry_run=False, run_agent_fn=None):
     today = date.today().isoformat()
     weekly_note = f"weekly_logs/{year}/{year}-W{week}.md"
 
-    config.ensure_current_week_raw_folder()
-
-    lock_dir = log_dir / "daily_ingest.lock"
+    lock_dir = config.brain_writer_lock()
     lock_max_age = (int(os.environ.get("MAX_SECONDS", ra.MAX_SECONDS)) + 30) * MAX_CLIPS_PER_RUN + 300
     with config.acquire_lock(lock_dir, max_age=lock_max_age) as held:
         if not held:
             log(f"another daily_ingest holds {lock_dir} — skipping")
             return 0
+
+        try:
+            ingest_proposal.pending(config.WORKSPACE)
+            recovery.pending_modes(config.WORKSPACE)
+        except (ValueError, OSError) as exc:
+            log(f"BLOCKED: {exc}")
+            return 1
+        config.ensure_current_week_raw_folder()
 
         if not config.RAW.is_dir():
             log(f"no raw dir at {config.RAW} — nothing to ingest; exiting")
@@ -249,7 +355,12 @@ def run(dry_run=False, run_agent_fn=None):
 
         manifest = config.RAW / ".ingested.log"
         failmf = config.RAW / ".failed.log"
-        manifest.touch(exist_ok=True)
+        for state in (manifest, failmf):
+            try:
+                ingest_proposal.snapshot(config.WORKSPACE, state)
+            except (OSError, ValueError, UnicodeError) as exc:
+                log(f"unsafe ingest state ({type(exc).__name__})")
+                return 1
 
         new_list = []
         for f in find_candidate_clips(config.RAW):
@@ -259,7 +370,11 @@ def run(dry_run=False, run_agent_fn=None):
                 continue
             if manifest_name_seen(manifest, rel):
                 continue
-            h = hashlib.sha256(f.read_bytes()).hexdigest()
+            try:
+                h = hash_clip(f, config.WORKSPACE)
+            except (OSError, ValueError) as exc:
+                log(f"skip unsafe raw clip {rel}: {exc}")
+                continue
             if manifest_hash_seen(manifest, h):
                 log(f"skip (duplicate content of an already-ingested clip): {rel} [{h[:12]}]")
                 manifest_append(manifest, h, rel)
@@ -285,13 +400,7 @@ def run(dry_run=False, run_agent_fn=None):
         # Lock raw/ notes read-only while agent calls run (restored below,
         # always, even on an exception mid-loop).
         candidates = find_candidate_clips(config.RAW)
-        for p in candidates:
-            try:
-                p.chmod(p.stat().st_mode & ~stat.S_IWUSR & ~stat.S_IWGRP & ~stat.S_IWOTH)
-            except OSError:
-                pass
-
-        try:
+        with protected_sources(candidates, config.RAW, journal_root=config.WORKSPACE):
             total_ingested = 0
             consecutive_bad = 0
             attempted = 0
@@ -309,27 +418,36 @@ def run(dry_run=False, run_agent_fn=None):
                     continue
                 attempted += 1
                 src_link = f"raw/{rel.removesuffix('.md')}"
-                prompt = build_prompt(rel, src_link, weekly_note, year, week, today)
-
-                log(f"ingesting: {rel}")
-                rc = run_agent_fn(prompt, log=str(log_path), brain=str(config.BRAIN))
-                if rc == 0:
-                    if wiki_has_link(config.BRAIN / "wiki", f"[[{src_link}]]"):
-                        curate_new_wiki_pages(config.WORKSPACE, src_link, log_path)
-                        h = hashlib.sha256((config.RAW / rel).read_bytes()).hexdigest()
-                        manifest_append(manifest, h, rel)
-                        total_ingested += 1
-                        log(f"OK: {rel}")
-                        consecutive_bad = 0
-                        fail_clear(failmf, rel)
-                    else:
-                        log(f"NO-OP (exit 0 but no wiki link to {src_link}): {rel} — NOT recorded, will retry next run")
-                        consecutive_bad += 1
-                        fail_bump(failmf, rel)
-                else:
-                    log(f"FAILED (rc={rc}; may have timed out after {ra.MAX_SECONDS}s): {rel} — NOT recorded, will retry next run")
+                clip = config.RAW / rel
+                try:
+                    source_hash = hash_clip(clip, config.WORKSPACE)
+                    clip_text = read_context_text(clip)
+                    proposal_prompt = ingest_proposal.prompt(rel, source_hash, clip_text)
+                    with tempfile.TemporaryDirectory(prefix="agentic-proposal-") as temporary:
+                        output = Path(temporary) / "proposal.json"
+                        output.touch(mode=0o600)
+                        log(f"requesting readonly proposal: {rel}")
+                        rc = run_agent_fn(proposal_prompt, log=str(log_path), brain=str(config.BRAIN), proposal_output=str(output))
+                        if rc != 0:
+                            raise ValueError(f"proposal provider exited {rc}")
+                        if hash_clip(clip, config.WORKSPACE) != source_hash:
+                            raise ValueError("source changed after proposal")
+                        ingest_proposal.apply(config.WORKSPACE, rel, source_hash, read_context_text(output))
+                    # Completion is recorded only after all required writes verified.
+                    total_ingested += 1
+                    log(f"OK: {rel}")
+                    consecutive_bad = 0
+                    fail_clear(failmf, rel)
+                except (OSError, ValueError, UnicodeError) as exc:
+                    # Never copy model output into diagnostics.
+                    log(f"FAILED: proposal or required output validation ({type(exc).__name__}); NOT recorded: {rel}")
                     consecutive_bad += 1
                     fail_bump(failmf, rel)
+                    try:
+                        ingest_proposal.pending(config.WORKSPACE)
+                    except (OSError, ValueError):
+                        log("BLOCKED: incomplete transaction retained for deliberate recovery")
+                        return 1
 
                 if consecutive_bad >= 2:
                     log(f"QUOTA/BUDGET WALL suspected after {attempted} clips — stopping this run; remaining clips retry next run")
@@ -339,12 +457,6 @@ def run(dry_run=False, run_agent_fn=None):
             pending = total_new - total_ingested
             log(f"daily_ingest done — ingested {total_ingested}/{total_new} clip(s); {pending} still pending")
             return 0
-        finally:
-            for p in candidates:
-                try:
-                    p.chmod(p.stat().st_mode | stat.S_IWUSR)
-                except OSError:
-                    pass
 
 
 def self_test():
@@ -364,14 +476,9 @@ def self_test():
         raw_week = ws / "brain" / "raw" / "2026" / "W01 Jan 5-9"
         raw_week.mkdir(parents=True)
 
-        # Real context.py + its dependencies, so the curate --apply
-        # subprocess this test's fake_agent_ok path triggers genuinely runs
-        # (not just "didn't crash the harness" — a real WARN-and-continue
-        # failure here would otherwise be invisible; see the checks below).
+        # JSON-producing fakes exercise the real deterministic writer below.
         syscfg = ws / "System_Config"
         syscfg.mkdir(exist_ok=True)
-        for name in ("context.py", "context_curate.py", "context_catalog.py", "context_validate.py"):
-            shutil.copy(Path(__file__).parent / name, syscfg / name)
 
         import config as _cfg  # same cached module object as the top-level import
         orig = (_cfg.WORKSPACE, _cfg.BRAIN, _cfg.RAW, _cfg.LOG_DIR)
@@ -390,20 +497,22 @@ def self_test():
 
         calls = []
 
-        def fake_agent_ok(prompt, log=None, brain=None):
+        def fake_agent_ok(prompt, log=None, brain=None, proposal_output=None):
             calls.append(prompt)
-            # Simulate the coder having written a wiki page linking the clip.
-            src_line = [l for l in prompt.splitlines() if l.startswith("Clip to process:")][0]
-            rel = src_line.split("raw/", 1)[1]
-            link = f"raw/{rel.removesuffix('.md')}"
-            (_cfg.BRAIN / "wiki" / f"{Path(rel).stem}.md").write_text(f"# Page\n- [[{link}]]\n", encoding="utf-8")
+            import json
+            import re
+            source_hash = re.search(r'"source_sha256":"([a-f0-9]{64})"', prompt).group(1)
+            relative = json.loads(prompt.split("Source filename is data: ", 1)[1].split("\nBEGIN", 1)[0])
+            value = {"version": 1, "source_sha256": source_hash, "page": {
+                "slug": Path(relative).stem, "title": "Clip entity", "summary": "A sourced summary.", "facts": ["A sourced fact."]}}
+            Path(proposal_output).write_text(json.dumps(value), encoding="utf-8")
             return 0
 
-        def fake_agent_noop(prompt, log=None, brain=None):
+        def fake_agent_noop(prompt, log=None, brain=None, proposal_output=None):
             calls.append(prompt)
-            return 0  # exit 0 but never wrote a wiki link
+            return 0  # exit 0 without a valid proposal
 
-        def fake_agent_fail(prompt, log=None, brain=None):
+        def fake_agent_fail(prompt, log=None, brain=None, proposal_output=None):
             calls.append(prompt)
             return 1
 
@@ -412,20 +521,19 @@ def self_test():
         check("dry-run returns 0", rc == 0, rc)
         check("dry-run makes no agent calls", len(calls) == 0, len(calls))
 
-        # Real run with a successful agent: both clips ingested, curated.
+        # Real run with a successful proposal: all required outputs verified.
+        if os.name != "nt":
+            clip_a.chmod(0o400)
         rc = run(dry_run=False, run_agent_fn=fake_agent_ok)
         check("real run returns 0", rc == 0, rc)
         check("both clips triggered an agent call", len(calls) == 2, len(calls))
+        if os.name != "nt":
+            check("read-only source original mode restored", stat.S_IMODE(clip_a.stat().st_mode) == 0o400)
         manifest = _cfg.RAW / ".ingested.log"
         check("manifest has 2 entries", len(manifest.read_text(encoding="utf-8").splitlines()) == 2)
 
-        # Curation actually ran (the $ROOT-bug fix, see build_prompt/
-        # curate_new_wiki_pages docstring) — a WARN-and-continue subprocess
-        # failure would otherwise be invisible; assert its real effect.
-        ingest_log = (_cfg.LOG_DIR / "daily_ingest.log").read_text(encoding="utf-8")
-        check("no curation failure logged", "curation failed" not in ingest_log, ingest_log)
-        curation_records = list((ws / "brain" / "records" / "sessions").glob("curation-*.md"))
-        check("curation wrote at least one session record", len(curation_records) >= 1, curation_records)
+        check("required index output exists", (ws / "brain/wiki/index.md").is_file())
+        check("required transaction completed", '"state": "complete"' in (ws / "System_Config/logs/ingest-transaction.json").read_text(encoding="utf-8"))
 
         # Re-run: nothing new (name-seen dedup), no additional agent calls.
         calls.clear()

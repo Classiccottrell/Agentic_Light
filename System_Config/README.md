@@ -5,6 +5,19 @@ script here runs by hand; that's the only way it runs in Agentic Light.**
 
 ## Scripts (this batch)
 
+- **`spinup.sh`** — `spinup.sh <name> "<prompt>" [--dir <path>]` launches a
+  long headless `claude -p` task unattended in a detached tmux session
+  (`claude-<name>`) wrapped in `caffeinate -ims`; `ls` / `peek <name>` /
+  `attach <name>` / `stop <name>` manage sessions. Still run by hand (no
+  scheduler). Output is tee'd to `logs/spinup-<name>.log` (gitignored
+  `*.log`). The prompt travels through a private temp file read inside the
+  session, never interpolated into the tmux command; session names are
+  restricted to `[A-Za-z0-9_-]`; duplicate names and missing tmux/claude
+  are refused. Calls `claude` directly — it does not go through
+  `config.py`'s provider resolution. Caveat: tmux survives closing the
+  terminal, not the Mac sleeping; `caffeinate` only holds on power with the
+  lid open, or lid closed in clamshell mode (power plus external display).
+  For laptop-independent runs use a remote/cloud agent.
 - **`config.py`** — shared, relocatable configuration module (a library, not
   a CLI); every script that needs it imports it (`import config`, or, from
   outside `System_Config/`, `sys.path.insert(0, ".../System_Config"); import
@@ -31,9 +44,11 @@ script here runs by hand; that's the only way it runs in Agentic Light.**
   logic, warning on failure — the explicit equivalent of what bash's
   automatic `source`-time side effect used to give every caller for free).
   Provides `acquire_lock(lock_dir, max_age=3600)`, an atomic-`mkdir` lock
-  (a context manager) shared by the scripts below — a lock older than
-  `max_age` seconds is treated as abandoned by a killed/crashed run and
-  reclaimed once. Provides `ensure_current_week_raw_folder()`, an idempotent
+  (a context manager) shared by the scripts below. Existing locks are never
+  reclaimed automatically; `max_age` is retained for caller compatibility.
+  Recovery requires stopping all writers first and deliberately inspecting
+  the lock. Release checks the acquired directory identity so an old holder
+  cannot remove a replacement lock. Provides `ensure_current_week_raw_folder()`, an idempotent
   `mkdir -p` of the current ISO week's `brain/raw/YYYY/Wnn label/` folder;
   called by both `monday_init.py` and `daily_ingest.py` so a note always has
   somewhere to land regardless of which script runs first. `week_info()`
@@ -59,22 +74,57 @@ script here runs by hand; that's the only way it runs in Agentic Light.**
   set by `config.resolve_agent_provider()`, called internally on every
   invocation) with a wall-clock watchdog (`MAX_SECONDS`, default 300s) and a
   Claude-only budget cap (`MAX_BUDGET`). cwd defaults to `config.BRAIN`
-  (override via the `brain=` argument). The Claude adapter allows file tools, denies Bash/web and
-  other escape tools, and uses `acceptEdits`; Gemini uses
+  (override via the `brain=` argument). The Claude adapter uses `--restricted`,
+  an exclusive `Read,Write,Edit,Glob,Grep` tool list, empty strict MCP config,
+  disabled slash commands and disabled Chrome, plus `acceptEdits` and explicit
+  escape-tool denials. Argument fixtures verify the flags; a live outside-brain
+  refusal has not been exercised. Gemini uses
   `--add-dir "$BRAIN" --sandbox --approval-mode auto_edit` (`--add-dir` is
   required — `agy` silently ignores process cwd for writes without it,
   landing them in `~/.gemini/antigravity-cli/scratch/` instead); Codex uses
   `exec --sandbox workspace-write`. Ollama is inference-only, so write
-  workflows reject it with exit 64 without invoking it. The watchdog runs
-  on a background `threading.Thread` against the actual `subprocess.Popen`
-  object (`proc.terminate()`, then `proc.kill()` after a 20s grace period if
-  the process hasn't exited) — no raw PID re-signaling, so there's no
-  PID-reuse race to guard against (the bash original's sentinel-file
-  handshake existed specifically to avoid that race; Python's `Popen`
-  handle makes it structurally impossible). Configured models are passed
-  with each executable CLI's native model flag.
+  workflows reject it with exit 64 without invoking it. On POSIX, each CLI starts
+  in a new session; the wrapper signals its original process group with TERM then
+  KILL after a one-second grace, including after the leader exits successfully.
+  Only the direct child is reaped; signal delivery does not prove every descendant
+  has finished or that pending kernel I/O has completed. Handled TERM/HUP/INT cancellation is cleaned
+  when called on the main thread; deliberate session escapes and wrapper SIGKILL
+  remain outside this best-effort protection. Unattended Windows execution is refused before provider resolution; native
+  descendant containment has not been verified. Watchdog deadline
+  and cleanup grace must be finite and positive. Denied or unconfirmed POSIX
+  cleanup raises `config.CleanupIncomplete` and latches a failure in the current
+  process: later provider launches and lock acquisitions are refused. Held brain
+  and pipeline lock directories remain in place, and ingest keeps source modes
+  protected while closing its descriptors. Recovery is manual: quiesce all
+  writers, inspect/stop surviving descendants, inspect sources and restore their
+  intended modes, deliberately remove retained locks, then restart the caller.
+  Ingest now persists original source identities/modes/hashes before chmod; other
+  provider callers have no source-mode journal. There is no public latch reset. Configured models are passed with each executable CLI's
+  native model flag.
   Provider fallback happens only before launch when an executable
   is missing; a launched command's non-zero exit is returned without retry.
+  Provider diagnostics merge stdout/stderr into a nonblocking pipe, cap total
+  capture at 1 MiB (exit 122 on overflow), and redact before writing a log.
+  `diagnostic_redaction.py` buffers at most one 64 KiB record, omits overlong
+  records, suppresses multiline private keys and masks shaped tokens, credential
+  URLs and credential assignments across arbitrary pipe chunks. Partial records
+  are never flushed before sanitization; no raw diagnostic spool is created.
+  Terminal escape commands (including OSC/CSI) and C0/C1 controls other than
+  newline/tab are removed before secret recognition, so styling cannot split
+  a shaped credential and diagnostic output cannot issue clipboard commands.
+  This pattern-based hygiene cannot identify every possible secret. Readonly
+  proposal stdout remains a separate raw JSON protocol capped at 64 KiB plus one
+  overflow-detection byte, written only to an owned, single-link regular mode-600
+  file; proposal stderr is discarded. The proposal JSON is never rewritten as
+  a diagnostic or copied into the log.
+  Provider, daily-ingest, Friday and pipeline logs use `safe_log.py`: owned,
+  single-link regular files, nofollow opens, pinned parent/file identities and
+  mode 0600. Logs stop at 8 MiB total or 256 KiB per append; archive a full log
+  deliberately before retrying. Existing safe regular logs are tightened only
+  after descriptor validation. Parent aliases refuse except the exact root-owned
+  macOS `/tmp` and `/var` aliases. The POSIX helper and cooperative append lock
+  do not isolate a hostile same-user writer between a check and a syscall.
+  Friday CLI dry-run returns before log or directory creation.
   Each call runs one foreground task and waits for it. No provider adapter
   schedules work or creates a background retry.
 - **`test_providers.py`** — fake-binary shell check for exact Gemini/Codex
@@ -83,7 +133,10 @@ script here runs by hand; that's the only way it runs in Agentic Light.**
   behavior, no-executable exit 127, and Ollama write-workflow refusal. Chains
   `test_run_agent.py` at the end (as a fresh subprocess), so
   `python3 System_Config/test_providers.py` remains the single entrypoint.
-- **`test_run_agent.py`** — regression test for the gemini/agy `--add-dir`
+- **`test_run_agent.py`** — isolated Claude capability-argument checks and
+  POSIX descendant cleanup fixtures for success, timeout and cancellation,
+  plus denied-cleanup/unconfirmed-wait guard retention,
+  plus a regression test for the gemini/agy `--add-dir`
   write-confinement fix: stubs `agy` to emulate the real binary's
   cwd-ignoring write behavior, asserts a write lands in `$BRAIN` with the fix
   present, then filters the `--add-dir` line out of a copy of
@@ -106,28 +159,20 @@ script here runs by hand; that's the only way it runs in Agentic Light.**
   `date`); `config.resolve_agent_provider()`/`config.validate_config()` run
   first (warn-only), the explicit equivalent of what bash's automatic
   `source`-time side effect used to give every caller for free.
-  `config.acquire_lock` (10 min stale-reclaim); `--dry-run` (or `DRY_RUN=1`)
+  `config.acquire_lock` (fail closed on an existing lock); `--dry-run` (or `DRY_RUN=1`)
   preview. `--self-test` covers ISO-week edge cases (a Sunday anchoring back
   to Monday, a month-crossing label, the 2025-12-29 → 2026-W01/Q4 ISO-year
   rollover) plus a real isolated-workspace dry-run/write/idempotency/
   vacation-recovery integration run.
-- **`friday_process.py`** — weekly close-out. Appends a close-out line to
-  the week's `## Agent Sessions` section (or the legacy `## Claude Sessions`
-  heading, matched for compatibility with pre-rename notes; a plain Python
-  line-scan port of the equivalent awk), fills the Master Note row's
-  Summary cell — rewrites every row whose trimmed 2nd `|`-delimited field
-  matches the week tag, leaving every other line byte-identical (backup →
-  rewrite → validate → rollback, same backup-kept-on-failure discipline as
-  `monday_init.py`'s Master Note edit). Differs from `monday_init.py` in
-  two ways: validation requires the row count to stay *exactly* equal
-  (`monday_init.py` only requires it not to *drop*, since a legitimate
-  insert grows it), and a "no row matched the week tag" outcome here
-  also keeps the backup (logged as a WARNING, not a validation failure).
-  Optional `[YYYY-Www]` positional argument
-  (defaults to the current ISO week). `config.acquire_lock` (10 min
-  stale-reclaim); `--dry-run` (or `DRY_RUN=1`) preview; `--self-test` covers
-  the stamp/rewrite logic directly plus a real isolated-workspace run. No
-  microsite regen and no GitHub Pages publish here.
+- **`friday_process.py`** — weekly close-out. Requires the matching Master Note
+  row and index sentinel before writing. It persists a bounded started transaction
+  containing original identities/bytes and expected hashes, verifies the Master
+  summary before installing the weekly close-out stamp, then marks completion.
+  Missing row/master, validation or write failure returns1; a partial transaction
+  blocks retry for deliberate recovery. Completed reruns verify both outputs.
+  `--dry-run` previews and `--self-test` uses an isolated workspace. Per-file atomic
+  replacement is not a multi-file crash transaction, and same-user ancestor races
+  remain outside this cooperative writer contract.
 - **`log_session.py`** — launcher-level session logger (deterministic, no
   AI call). `log_session.py --provider <name> --role <role> --status
   <exit-code> --reason <exit|timeout|signal|refused> [--note <path>]`
@@ -142,9 +187,14 @@ script here runs by hand; that's the only way it runs in Agentic Light.**
   `LOG_SESSION_NOTE`, which `pipeline/test_pipeline.py` sets so fixtures
   never write into `brain/`) is never auto-created. If
   `monday_init.py` fails or the note is still missing, it prints a warning
-  to stderr and exits 0 (logging never fails the pipeline). No lock
-  conflict: `monday_init.py` locks `System_Config/logs/monday_init.lock`,
-  `pipeline/run.py` locks `pipeline/logs/.run.*.lock`. `--self-test` runs
+  to stderr and exits 0 (logging never fails the pipeline). Monday initialization,
+  Friday close-out, ingest and session logging all use `brain_writer_lock()`:
+  `System_Config/logs/brain-writer.lock`. A busy writer causes a warning/skip;
+  rerun skipped work after it finishes. Logging initializes a missing note before
+  acquiring this non-reentrant lock. Ingest holds it across its proposal/verified-write
+  children; those children must not reacquire it. Stop all old script processes
+  before upgrading from the separate per-script locks. `pipeline/run.py` keeps
+  its separate `pipeline/logs/.run.*.lock`. `--self-test` runs
   its own checks against temp fixtures (including a temp copy of the
   workspace scripts for the auto-init path; the real vault is never
   touched). Called once by `pipeline/run.py` after the coder step completes.
@@ -191,15 +241,30 @@ script here runs by hand; that's the only way it runs in Agentic Light.**
   (`AGENTIC_LIGHT_CONTEXT_PACKET=1`, or automatically when the pipeline's
   target repo resolves to this workspace's own root) — never injected into an
   unrelated external target repo by default.
+  Profiles and includes must remain inside the selected workspace root;
+  profile names are single filename components. Symlink paths and hardlinked
+  aliases are refused. Context input reads accept regular UTF-8 files up to
+  2 MiB and use nonblocking opens where supported, so named pipes cannot hang
+  packet assembly. Output limits do not replace these input checks.
 - **`context_validate.py`** / **`context_catalog.py`** — validate typed
   `brain/records/` Markdown and build disposable `brain/index/catalog.json`
   and `brain/index/links.json` projections. Markdown stays canonical; broken
   links, duplicate IDs, missing provenance, and invalid record sections fail
-  validation.
+  validation. Explicit validation inputs are checked before resolving symlinks;
+  outside and aliased sources return clean findings without reading their contents.
 - **`context.py`** — app-agnostic entrypoint: `validate`, `catalog`, `packet`,
   and `curate <record> --suggest|--review|--apply`. Profiles restrict packet
   context roots and explicit includes; curation proposes links from human
   records and applies only high-confidence links while recording an AI session.
+  Curation validates the source and session-output path before reading or
+  editing: only Markdown under `brain/records/`, `brain/wiki/`, and
+  `brain/weekly_logs/` is eligible. Raw clips and outside/symlink/hardlinked
+  sources are refused. Source updates and session records use atomic replacement;
+  these checks do not isolate against unrestricted same-user concurrent changes.
+- **`test_context_security.py`** — isolated regressions for outside-root curation,
+  symlink/hardlink secret aliases, redirected session output, immutable raw clips,
+  profile escapes, bounded inputs, named pipes, ingestion state aliases, and
+  cross-process contention between all four cooperating weekly writers.
 - **`test_context_layer.sh`** — end-to-end fixture covering record validation,
   frontmatter/body links, curation, FTS excerpts, bounded packets, unrelated
   profiles, broken links, duplicate IDs, stale embedding dimensions, Ollama
@@ -282,23 +347,40 @@ script here runs by hand; that's the only way it runs in Agentic Light.**
   `os.environ.setdefault()` *before* `import run_agent`, since that module
   captures both from the environment once, at import time.
   Content-hash manifest (`brain/raw/.ingested.log`, sha256-keyed) for
-  idempotent re-scans; quarantines a clip after 3 failed attempts
+  idempotent re-scans. Both manifest and failure state are preflighted before
+  dry-run discovery or any log/folder write, using the same bounded snapshot
+  reader as apply: 2 MiB maximum, strict UTF-8, no symlink components,
+  single-link regular files, current owner and stable identity. Missing state
+  means empty state; unsafe or oversized state fails without persistent changes.
+  Every subsequent state read repeats those checks, and failure-state rewrites
+  verify the prior snapshot before atomic installation. Raw clips are limited to 2 MiB; SHA256 uses bounded
+  64 KiB reads with regular-file and identity checks before and after the model
+  call. Unsafe/oversized clips never launch an agent, and unsafe post-call sources
+  are not recorded as successes. Quarantines a clip after 3 failed attempts
   (`brain/raw/.failed.log`); stops the run after 2 consecutive failures
   (suspected quota/budget wall — remaining clips retry next run).
-  `config.acquire_lock`, stale-reclaim threshold sized to
-  `MAX_CLIPS_PER_RUN × (MAX_SECONDS + 30s)` so a legitimately long ingest is
-  never reclaimed from under itself; `--dry-run` (or `DRY_RUN=1`) preview.
-  After a clip's agent call adds a wikilink, runs `context.py ... curate
-  <page> --apply` (subprocess, one per newly-linked wiki page) so cross-links
-  get suggested/applied — a failed curation call WARNs and continues, never
-  blocking the ingest record. (The bash original referenced an undefined
-  `$ROOT` at this exact call site — under `set -u` that aborted the instant
-  a real ingest ever matched a wikilink, so curation was dead code in
-  practice; this port uses `config.WORKSPACE` and is the first version
-  where curation actually runs, writing `## Related Context` sections and
-  `brain/records/sessions/curation-*.md`.) `--self-test` exercises the same
-  dedup/quarantine/wall logic with an injectable fake agent function — no
-  real provider call, no spend.
+  `config.acquire_lock` never reclaims an existing lock automatically;
+  `--dry-run` (or `DRY_RUN=1`) preview. Only regular, single-link clips with
+  no symlink path components are candidates. Temporary source permission
+  changes use preflighted open descriptors and restore the exact original mode
+  only while the source path still identifies its original inode. Partial failures
+  roll back every changed source; abrupt process death can leave modes protected.
+  Platforms without `os.fchmod` (including Windows) retain a portable path chmod
+  fallback with an inode identity check; a same-user replacement between the
+  check and chmod remains possible. Windows behavior has not been exercised here.
+  These permission changes are an accidental-edit
+  backstop, not isolation against an unrestricted same-user process.
+  RAW, BRAIN and log paths are checked against the workspace before any
+  directory, log, manifest or permission write; a redirected raw root is refused.
+  The selected provider returns a bounded readonly JSON proposal; it never receives
+  live Write/Edit tools in ingestion. The deterministic writer validates the exact
+  source identity and installs wiki, index, weekly session and hash manifest inside
+  a durable transaction barrier. Backlinks alone never establish completion.
+  New destinations install exclusively so concurrent drafts are preserved; existing
+  destinations use identity checks and atomic replacement. Ancestor rename races
+  by an unrestricted same-user process remain outside this cooperative writer
+  contract. Every rendered output and serialized journal/receipt is prebounded
+  before the first write. `--self-test` uses JSON-producing fakes without spend.
 
 - **`memory_index.py`** — `memory_index.py [--root ROOT] [--force]`. Builds
   SQLite FTS5 over the unified context catalog; `--semantic` additionally
@@ -489,10 +571,10 @@ script here runs by hand; that's the only way it runs in Agentic Light.**
   and `gen_preset_pages.py` renders it on the preset page. `wcag-harness`
   shares `design-harness`'s exact roster; its gates are `["playwright",
   "axe", "vpat-lint"]` — the `axe` gate (`pipeline/lib/axe_gate.py`) runs
-  the target repo's `test:a11y`/`a11y` script and WARN-skips when there is
+  the target repo's `test:a11y`/`a11y` script and returns missing77 when there is
   none, and the `vpat-lint` gate (`pipeline/lib/vpat_lint_gate.py`) checks
   any `accessibility/vpat-draft.json` against 6 deterministic ITI-discipline
-  rules and WARN-skips when there is no draft (see `pipeline/README.md`'s
+  rules and returns missing77 when there is no draft (see `pipeline/README.md`'s
   "Accessibility (axe) gate" and "VPAT draft lint (vpat-lint) gate").
   Beyond that the differentiator is scope: the architect reviews semantic
   HTML structure, creative-director reviews contrast/visual hierarchy,
@@ -541,3 +623,50 @@ script here runs by hand; that's the only way it runs in Agentic Light.**
   instead of an object) could crash a helper on `.get()`; not a fresh-clone
   failure since these files are always machine-generated by `specialize.py`,
   but there's no defensive validation against hand-edited breakage.
+
+## Conformance v1, proposals and provenance
+
+`python3 System_Config/verify.py --report <explicit-json-path>` is the isolated
+current-source verification entry point. It excludes local provider/MCP/webhook
+secrets, dependencies, logs and personal brain data, records source hashes/platform
+and reports exact outcomes/skips. Pipeline fixtures substitute a fake boundary;
+`test_gate_boundary.py --native` separately requires actual macOS Seatbelt.
+No live provider, remote PR, notification, scheduler or browser e2e is exercised.
+
+`ingest_proposal.py` validates exact JSON fields, a source SHA-256, bounded inline
+text and a lowercase slug. The trusted writer appends preserved wiki content,
+updates the index and inserts a weekly session entry, verifies every output and
+includes the manifest as the fourth verified output before marking completion. A durable started transaction includes
+original bytes/identities and expected output hashes. Do not remove an incomplete
+journal by age: quiesce writers, inspect identities and any external edits, then
+recover deliberately. Per-file atomic replacement is not multi-file crash atomicity.
+`recovery.py --root <workspace> --json` inspects retained writer locks, transaction
+outputs and durable source identities/modes/hashes without changing them. It never
+proves quiescence or restores files/modes/locks. After stopping every writer, compare
+identities and original/expected hashes, preserve external edits, deliberately restore
+only matching sources, and retain evidence before manually clearing barriers.
+The public curator acquires the brain lock; internal `apply_held` is caller-owned
+and must never be invoked without the lock. Ingest no longer delegates live file
+writes or curation to a model. Readonly proposal mode supports Claude on
+POSIX; Codex/Gemini/Ollama refuse without changing provider after launch.
+
+Shared boundary/identity/proposal contract version 1 was reviewed in parallel with
+Agentic_Light_Broadcom on 2026-10-29; source manifests in verification evidence
+identify exact copied helper bytes. Further cross-fork changes require rerunning
+both contracts and independent review. This is source provenance, not a claim of
+native Windows support or live model refusal verification. Gate execution remains
+offline macOS only; authoritative browser/server e2e is blocked when it needs
+network, Mach IPC or user browser caches. See pipeline README for limits.
+
+Bundled skills retain their existing NOTICE/license metadata. Full dependency and
+instruction supply-chain history has not been verified. MCP examples now require
+an explicitly installed, reviewed executable; activation/version/integrity/update
+review is an operator decision, and no example is an installed capability.
+`spinup.sh` routes its foreground child through `run_agent.py`'s watchdog and
+provider contract; tmux/caffeinate do not add filesystem isolation or a scheduler.
+
+Codex proposal mode is currently refused: installed `codex exec --help` and the
+[official config reference](https://learn.chatgpt.com/docs/config-file/config-reference)
+do not establish isolation from every configured MCP/app/plugin catalog. Readonly
+filesystem arguments alone are insufficient evidence. Manual Codex retains the
+permissions of its own session; its source argv fixture proves argument shape only.

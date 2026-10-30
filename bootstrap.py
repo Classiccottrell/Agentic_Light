@@ -172,8 +172,8 @@ def _seed_mcp_json():
 
 def _configure_providers():
     print("→ Configuring agent providers…")
-    providers = os.environ.get("AGENTIC_LIGHT_PROVIDERS", "")
-    priority = os.environ.get("AGENTIC_LIGHT_PRIORITY", "")
+    providers = os.environ.get("AGENTIC_LIGHT_PROVIDERS", config.config_value("PROVIDERS") or "")
+    priority = os.environ.get("AGENTIC_LIGHT_PRIORITY", config.config_value("PRIORITY") or "")
     model_overrides = {}
 
     if not providers and sys.stdin.isatty():
@@ -202,7 +202,7 @@ def _configure_providers():
     lines = [f"PROVIDERS={providers}", f"PRIORITY={priority}"]
     for provider in PROVIDERS_ALL:
         env_key = f"AGENTIC_LIGHT_MODEL_{provider.upper()}"
-        model = os.environ.get(env_key) or model_overrides.get(provider, "")
+        model = os.environ.get(env_key, model_overrides.get(provider, config.config_value(f"MODEL_{provider.upper()}") or ""))
         if "\n" in model or "=" in model:
             print("Invalid model name.", file=sys.stderr)
             return 1

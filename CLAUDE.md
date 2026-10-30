@@ -3,6 +3,13 @@
 Lighter sibling of the parent workspace: Obsidian second brain + dev pipeline
 + self-bootstrapping. No background automation.
 
+## Agent Coordination
+
+Read [AGENT_COORDINATION.md](AGENT_COORDINATION.md) before taking ownership,
+editing in parallel or handing work to another assistant. It governs task leads,
+file ownership, preservation of existing work, handoffs and shared approval gates
+for whichever providers this harness already enables.
+
 ## Build / Run
 
 Windows note: `python3` may not exist (or may be a Microsoft Store stub)
@@ -17,7 +24,7 @@ command below.
 - `python3 pipeline/test_pipeline.py` — integration test for the whole pipeline gate/lock/secret-scan contract.
 - `python3 skills/skills.py list` — list available skills; `python3 skills/skills.py run <name> [args...]` runs `skills/<name>/run_<name>.py` (or `.sh`, or the sole `run_*` entrypoint found).
 - `python3 System_Config/monday_init.py` — weekly initializer: creates the current week's note from the template, the `brain/raw/` folder, and a Master Note Weekly Index row (backup → edit → validate → rollback); Vacation Recovery inserts one synthetic catch-up row if the last logged week is more than 7 days behind. `--dry-run` (or `DRY_RUN=1`) previews; `--self-test` runs its own fixtures (ISO-week edge cases + a real isolated-workspace run).
-- `python3 System_Config/friday_process.py [YYYY-Www]` — weekly close-out: stamps a close-out line into the week's `## Agent Sessions` section (or the legacy `## Claude Sessions` heading) and fills the Master Note row's Summary cell (backup → rewrite → validate → rollback). `--dry-run` (or `DRY_RUN=1`) previews; `--self-test` runs its own fixtures.
+- `python3 System_Config/friday_process.py [YYYY-Www]` — weekly close-out: stamps a close-out line into the week's `## Agent Sessions` section (or the legacy `## Claude Sessions` heading) and fills the Master Note row's Summary cell (required-output validation with a durable incomplete-transaction barrier). `--dry-run` (or `DRY_RUN=1`) previews; `--self-test` runs its own fixtures.
 - `python3 System_Config/daily_ingest.py` — scans `brain/raw/YYYY/Wnn label/*.md` for new clips and runs the agent CLI headlessly, one clip per call, to wikify them into `brain/wiki/`; content-hash manifest dedup, 3-attempt quarantine, 2-consecutive-failure wall. `--dry-run` (or `DRY_RUN=1`) previews; `--self-test` exercises the same logic with an injectable fake agent — no real provider call, no spend.
 - `python3 System_Config/healthcheck.py` — layered PASS/WARN/FAIL report, self-heals docs via `gen_site.py` / `gen_preset_pages.py` / `gen_governance.py`.
 - `python3 System_Config/gen_governance.py [--check|--dry-run]` — generates `GOVERNANCE.md` (per-role scope and risk flags, human sign-off gate, audit trail, this fork's live gate policy, config security) from `agents/*.md`, `agent-roster.json`, `gate-config.json`.
@@ -34,6 +41,8 @@ command below.
 - `python3 System_Config/white_label_check.py <fork> --name <name> --preset <preset>` — audit a pruned fork's identity, active role files, selected skills, and (via each generator's own `--check` mode) that generated output isn't stale, without modifying it.
 - `python3 System_Config/dashboard.py` — read-only terminal status readout: preset, provider, roster, gates, last agent session, recent pipeline runs.
 - `python3 System_Config/notify.py "<title>" "<body>"` — Slack/Google Chat webhook + opt-in local macOS banner dispatch.
+- `python3 System_Config/verify.py --report /private/tmp/agentic-verification.json` — isolated current-source conformance v1, fake providers/PRs; `--native` requires the real macOS offline boundary. Native Windows unattended execution and Linux gate backends are unsupported.
+- `python3 System_Config/test_ingest_proposal.py` — bounded JSON proposals, required wiki/index/weekly/manifest outputs, transaction barriers, concurrent-draft preservation, provider stdout limits and pure dry-run.
 - `python3 System_Config/test_encoding.py` — AST-based lint enforcing the Cross-Platform Constraints below (explicit `encoding=` on every text-mode `open()`/`fdopen()`/`Path.open()`/`read_text()`/`write_text()`/text-mode subprocess call; `newline=` on every write-mode `open()`/`fdopen()`; a `sys.stdout`/`sys.stderr` UTF-8 reconfigure in every `if __name__ == "__main__":` block) across every `.py` under `System_Config/`, `pipeline/`, `bootstrap.py`, and `skills/skills.py`.
 
 ## Provider Contract
@@ -60,6 +69,13 @@ Codex runs through
 `codex exec --sandbox workspace-write`. Ollama is inference-only and this
 write workflow fails fast with exit 64. Executed adapters have a wall-clock
 watchdog; only Claude has the wrapper's dollar budget flag.
+
+Ingestion grants the model readonly tools and accepts only a bounded JSON proposal.
+Claude on POSIX is the supported proposal adapter. Codex/Gemini/Ollama proposal
+mode refuses without retrying the selected provider. The trusted writer verifies
+all four required outputs and a durable transaction barrier before completion.
+Tool declarations and role prose express intended scope; host/provider enforcement
+and actual production QA evidence must be verified independently.
 
 ## Directory Map
 

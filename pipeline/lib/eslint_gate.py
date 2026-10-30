@@ -9,15 +9,20 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from gate_runner import run as run_contained
+from gate_metadata import package
+
+def execute(argv, target):
+    status, output = run_contained(argv, target)
+    print(output, end="")
+    return status
+
 
 
 def extract_script(key, package_json_path):
     """scripts[<key>] from package.json, or "" — native json.load, no jq
     dependency (bash's jq-or-grep/sed fallback is no longer needed)."""
-    try:
-        data = json.loads(package_json_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ""
+    data = package(package_json_path)
     return (data.get("scripts") or {}).get(key) or ""
 
 
@@ -36,28 +41,28 @@ def main():
         if npm is None:
             print("[eslint_gate] FAIL — scripts.lint is defined but npm was not found on PATH")
             return 1
-        proc = subprocess.run([npm, "run", "lint"], cwd=str(target), encoding="utf-8")
-        if proc.returncode == 0:
+        status = execute([npm, "run", "lint"], target)
+        if status == 0:
             print("[eslint_gate] PASS")
             return 0
-        print(f"[eslint_gate] FAIL — lint script exited {proc.returncode}")
-        return proc.returncode
+        print(f"[eslint_gate] FAIL — lint script exited {status}")
+        return status
 
     if any(target.glob(".eslintrc*")) or any(target.glob("eslint.config.*")):
-        print("[eslint_gate] ESLint config found, no lint script — running: npx eslint .")
-        npx = shutil.which("npx")
+        print("[eslint_gate] ESLint config found, no lint script — running: installed node_modules/.bin/eslint .")
+        npx = str(target / "node_modules/.bin/eslint") if (target / "node_modules/.bin/eslint").is_file() else None
         if npx is None:
-            print("[eslint_gate] FAIL — ESLint config found but npx was not found on PATH")
+            print("[eslint_gate] FAIL — ESLint config found but the installed project binary is missing")
             return 1
-        proc = subprocess.run([npx, "eslint", "."], cwd=str(target), encoding="utf-8")
-        if proc.returncode == 0:
+        status = execute([npx, "."], target)
+        if status == 0:
             print("[eslint_gate] PASS")
             return 0
-        print(f"[eslint_gate] FAIL — npx eslint exited {proc.returncode}")
-        return proc.returncode
+        print(f"[eslint_gate] FAIL — npx eslint exited {status}")
+        return status
 
     print("[eslint_gate] WARN — no ESLint config or lint script found; skipping")
-    return 0
+    return 77
 
 
 if __name__ == "__main__":

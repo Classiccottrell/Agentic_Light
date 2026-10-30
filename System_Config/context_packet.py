@@ -15,21 +15,23 @@ import sys
 from datetime import datetime
 from pathlib import Path
 
+from context_validate import read_context_text, safe_context_path
+
 ROOT = Path(__file__).resolve().parent.parent
 
 
 def _head_lines(path, n):
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        text = read_context_text(path)
+    except (OSError, ValueError, UnicodeError):
         return []
     return text.splitlines()[:n]
 
 
 def _tail_lines(path, n):
     try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+        text = read_context_text(path)
+    except (OSError, ValueError, UnicodeError):
         return []
     return text.splitlines()[-n:] if n > 0 else []
 
@@ -55,22 +57,37 @@ def build_packet(root, profile_name, profile_explicit, query, top, max_lines, ma
     will therefore behave differently between the two implementations.
     """
     lines = []
+    root = root.resolve()
+    if not isinstance(profile_name, str) or not profile_name or Path(profile_name).name != profile_name or profile_name in (".", ".."):
+        raise RuntimeError("context_packet: invalid profile name")
 
-    profile_path = root / "System_Config" / "context_profiles" / f"{profile_name}.json"
+    try:
+        profile_path = safe_context_path(root, root / "System_Config" / "context_profiles" / f"{profile_name}.json")
+    except ValueError as exc:
+        raise RuntimeError(f"context_packet: unsafe profile: {exc}") from None
     if not profile_path.is_file():
         if profile_explicit:
             raise RuntimeError(f"context_packet: profile not found: {profile_path}")
         name, context_root, include_paths = "agentic-light", "brain", ["ROADMAP.md"]
     else:
         try:
-            data = json.loads(profile_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
+            data = json.loads(read_context_text(profile_path))
+            if not isinstance(data, dict):
+                raise ValueError("profile must be an object")
+        except (OSError, ValueError, UnicodeError) as exc:
             raise RuntimeError(f"context_packet: cannot read profile {profile_path}: {exc}")
         name = data.get("name") or "unnamed"
         context_root = data.get("context_root") or "brain"
         include_paths = data.get("include_paths") or []
 
-    context_dir = root / context_root
+    if (not isinstance(context_root, str) or not isinstance(include_paths, list)
+            or any(not isinstance(include, str) for include in include_paths)):
+        raise RuntimeError("context_packet: invalid context root or include paths")
+    try:
+        context_dir = safe_context_path(root, root / context_root)
+        includes = [(include, safe_context_path(root, root / include)) for include in include_paths if include]
+    except ValueError as exc:
+        raise RuntimeError(f"context_packet: unsafe profile path: {exc}") from None
     if not context_dir.is_dir():
         raise RuntimeError(f"context_packet: context root not found: {context_dir}")
 
@@ -89,16 +106,17 @@ def build_packet(root, profile_name, profile_explicit, query, top, max_lines, ma
     if not profile_explicit:
         lines.append("## Roadmap")
         roadmap = root / "ROADMAP.md"
-        if roadmap.is_file():
+        if roadmap.is_file() and not roadmap.is_symlink():
             lines.extend(_head_lines(roadmap, 80))
         else:
             lines.append("ROADMAP.md unavailable")
         lines.append("")
         lines.append("## Active Preset")
         active_preset = root / "System_Config" / ".active-preset"
-        if active_preset.is_file():
-            lines.append(active_preset.read_text(encoding="utf-8", errors="replace").strip())
-        else:
+        try:
+            active_preset = safe_context_path(root, active_preset)
+            lines.append(read_context_text(active_preset).strip())
+        except (OSError, ValueError, UnicodeError):
             lines.append("unspecialized")
         lines.append("")
         lines.append("## Recent Session Facts")
@@ -111,16 +129,13 @@ def build_packet(root, profile_name, profile_explicit, query, top, max_lines, ma
         # instead be treated as a PREFIX of "2026 Master Note.md" and sort
         # first) — a real, empirically-confirmed divergence in this repo's
         # own brain/weekly_logs/, not a hypothetical.
-        candidates = sorted(weekly_dir.rglob("*.md"), key=str) if weekly_dir.is_dir() else []
+        candidates = _safe_markdown(root, weekly_dir) if weekly_dir.is_dir() else []
         if candidates:
             lines.extend(_tail_lines(candidates[-1], 25))
         else:
             lines.append("No weekly log found")
     elif include_paths:
-        for include in include_paths:
-            if not include:
-                continue
-            path = root / include
+        for include, path in includes:
             if not path.is_file():
                 continue
             lines.append(f"## Profile Include: {include}")
@@ -133,18 +148,15 @@ def build_packet(root, profile_name, profile_explicit, query, top, max_lines, ma
     # files/dirs (a leading '.') are skipped, matching `rg`'s default
     # behavior on the --query path below (see build_packet's docstring on
     # the query-match method's other, accepted differences from `rg`).
-    md_files = sorted(
-        (p for p in context_dir.rglob("*.md") if p.is_file() and not any(part.startswith(".") for part in p.relative_to(context_dir).parts)),
-        key=str,
-    )
+    md_files = _safe_markdown(root, context_dir)
     if query:
         query_lc = query.lower()
         matches = []
         for p in md_files:
             try:
-                if query_lc in p.read_text(encoding="utf-8", errors="replace").lower():
+                if query_lc in read_context_text(p).lower():
                     matches.append(p)
-            except OSError:
+            except (OSError, ValueError, UnicodeError):
                 continue
             if len(matches) >= top:
                 break
@@ -162,6 +174,27 @@ def build_packet(root, profile_name, profile_explicit, query, top, max_lines, ma
 
     text = "\n".join(lines[:max_lines]) + "\n"
     return text.encode("utf-8")[:max_bytes]
+
+
+def _safe_markdown(root, directory):
+    try:
+        safe_context_path(root, directory)
+    except ValueError:
+        return []
+    found = []
+    for path in directory.rglob("*.md"):
+        if any(part.startswith(".") for part in path.relative_to(directory).parts):
+            continue
+        try:
+            safe_context_path(root, path)
+            # Select only regular single-link inputs; do not open here.
+            info = path.lstat()
+            if not path.is_file() or path.is_symlink() or info.st_nlink != 1:
+                continue
+        except (OSError, ValueError):
+            continue
+        found.append(path)
+    return sorted(found, key=str)
 
 
 def _positive_int(raw, default):

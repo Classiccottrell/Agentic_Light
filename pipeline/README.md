@@ -18,6 +18,12 @@ python3 pipeline/run.py --help   # print usage and exit
 
 ## Flow
 
+0. **Coordination agreement** — before gate validation or target work, read the
+   harness-root [AGENT_COORDINATION.md](../AGENT_COORDINATION.md) as UTF-8. A
+   missing, unreadable, invalid or empty agreement stops the run with an actionable
+   error. The normal provider coder prompt receives its exact text before the
+   task, skill guidance and optional reference context. Provider configuration and
+   the existing custom-coder command interface stay unchanged.
 0. **Pre-flight sensitive-file scan** — before the coder step, `run.py` scans
    the target repo for filenames matching `.env*`, `*.key`, `*.pem`,
    `id_rsa*` (including gitignored files — that's normally where a real
@@ -112,8 +118,9 @@ python3 pipeline/run.py --help   # print usage and exit
    without faking a TTY, not as a way to skip human approval on a real run.
    Setting it alone, without the guard flag, is ignored (with a stderr
    warning) and the real interactive gate still runs.
-4. **PR creation** (`lib/pr_create.py <target-repo> --confirmed`) — only
-   called by `run.py`, only after explicit approval.
+4. **PR creation** (`lib/pr_create.py <target-repo> --approval-record PATH --confirmed`) —
+   after explicit approval and exact remote commit preflight. An unpushed branch
+   stops with its receipt saved for the manual reviewed-push/resume flow below.
 
 `agents/qa.md` and `agents/eng-manager.md` are not part of this chain —
 they're orchestrator-dispatched (Agent-tool) roles for optional gap-review,
@@ -167,12 +174,12 @@ gates configured, not malformed) and simply runs zero gates.
    `npm run <key>`. Exit 0 → `PASS`; non-zero → `FAIL`, propagated, and
    `run.py` hard-stops before the human gate.
 2. Otherwise `@axe-core/cli`, `@axe-core/playwright`, or `pa11y` in
-   `dependencies`/`devDependencies` → `WARN`, exit 0, **nothing runs**. The
+   `dependencies`/`devDependencies` → `MISSING`, exit 77, **nothing runs**. The
    CLI tools need a URL to scan, and `@axe-core/playwright` is a library
    called from the repo's own specs (which the `playwright` gate already
    runs). The gate never guesses a URL or starts a server; the WARN tells you
    to add a `test:a11y` script that does.
-3. Neither → `WARN`, exit 0, stating plainly that no automated accessibility
+3. Neither → `MISSING`, exit 77, stating plainly that no automated accessibility
    check ran and pointing to `skills/wcag-audit/references/running-axe.md`
    for the manual path.
 
@@ -192,7 +199,7 @@ markers, no Markdown leak in remarks/limitations, and automated-only
 evidence capped below `Supports`/`Does Not Support`. Full rule list:
 `skills/vpat-authoring/references/lint-rules.md`.
 
-- No draft file at the resolved path → `WARN`, exit 0, points to
+- No draft file at the resolved path → `MISSING`, exit 77, points to
   `skills/vpat-authoring/SKILL.md`. Skipping.
 - Draft present and passes all 6 rules → `PASS`, exit 0. Proves structure
   and ITI-discipline compliance only — not semantic accuracy; human
@@ -216,7 +223,7 @@ own line per clip.
 
 ## Contract: 100% pass before the patch is even shown to a human
 
-Every gate runs and must pass (or be skipped, see below) **before** the diff
+Every required gate runs and must pass; only explicitly optional missing checks may skip **before** the diff
 is rendered at the Human Gate. The patch is never presented for human review
 if a gate actually failed.
 
@@ -238,16 +245,12 @@ particular `pr_create.py` is never invoked on any failure path. Every step's
 outcome is visible in `pipeline/logs/<run-id>.log` (the whole run is teed to
 it).
 
-## WARN-vs-hard-stop: missing config vs. failing run
+## Missing and failing checks
 
-- **No ESLint/Playwright/a11y setup found at all** in the target repo (no
-  `scripts.lint`/`.eslintrc*`/`eslint.config.*`, no
-  `scripts["test:e2e"|"e2e"]`/`playwright.config.*`, no
-  `scripts["test:a11y"|"a11y"]`) → the gate prints
-  `WARN`, exits 0, and the pipeline continues. Keeps the pipeline usable
-  against repos that don't use ESLint/Playwright.
-- **A config/script exists and the actual run fails** (non-zero exit) → the
-  gate prints `FAIL`, propagates the non-zero exit, and `run.py` hard-stops.
+Missing tooling/setup returns77. Every string gate and every object without
+`required:false` is required, so a missing check blocks readiness. Optional
+missing outcomes remain explicit in approval evidence. A configured check that
+fails always blocks. The pipeline never acquires tools with npx.
 
 ## Human Gate exit codes
 
@@ -262,13 +265,41 @@ it).
 
 ## pr_create.py guard
 
-`lib/pr_create.py` requires a literal `--confirmed` flag as its second
-argument so a plain `pr_create.py <target-repo>` call — a stray invocation
-from a script, a shell-history recall, someone poking at `lib/` directly —
-doesn't skip the human gate by accident. This is an accident guard for a
-single-user interactive tool, not a security boundary: anyone who can run
-the script at all can also type `--confirmed`. It also checks `gh` is
-installed and `gh auth status` before calling `gh pr create --draft`.
+`lib/pr_create.py` requires `--confirmed --approval-record <private-json>`.
+The receipt binds the approved base/head/tree/diff, complete target inventory,
+Git config, publication destination/base branch and harness gate policy plus
+required/optional outcomes. It is verified before remote preflight and immediately
+before draft PR creation. Same-user
+receipt/harness rewrites remain outside this cooperative accident guard.
+
+Target inventory includes ignored files, symlinks and empty directory names/modes,
+excluding Git database directories. It stops after 100,000 entries, 128 directory
+levels, 1 GiB of file/link bytes or 64 MiB per file. Directory enumeration is bounded
+before sorting or descent; exceeding a limit refuses approval/publication.
+
+Publication v1 requires one locally configured static HTTPS `origin` URL and at
+most one push URL with the same host/owner/repository. SSH, credentials in URLs,
+Git includes and URL rewrites require manual publication review and are refused
+before the coder runs. The original symbolic base branch/SHA and origin are bound
+before branch creation. `gh api --hostname` checks the approved remote base and
+tested head commits; `gh pr create` receives explicit `--repo`, `--base` and
+`--head` selectors. Ambient host/repository/debug/UI overrides are excluded from
+these calls, while the existing token/config credential source is preserved.
+
+The pipeline does not push or fork. A newly created branch must be manually
+reviewed and pushed to the approved origin before PR creation can succeed. A
+missing or changed remote ref stops with the saved approval receipt intact.
+After the reviewed push, resume with
+`python3 pipeline/lib/pr_create.py /path/to/target "Approved title" --approval-record /path/to/run.approval.json --confirmed`.
+Changes to approved files, local Git config, base commit or harness policy require
+fresh checks and approval. Remote queries are limited to 30 seconds and 64 KiB;
+raw authentication diagnostics are withheld.
+
+Helper output failures stop the pipeline and retain writer guards after bounded
+cleanup attempts. An interrupted adapter may own nested sessions; their cleanup
+requires manual inspection before recovery. Local trusted Git commands used to
+capture identity still have no general time/output bound; the finite inventory
+and GitHub CLI limits do not cover those commands.
 
 ## Tests
 
@@ -281,9 +312,9 @@ Playwright gate failure, no-TTY pending behavior, a declined human-gate
 response (exercised directly against `lib/human_gate.py` via a pty, since a
 declined *interactive* response needs a real TTY), a direct
 `lib/pr_create.py` call without `--confirmed`, and three axe-gate runs
-(no a11y tooling → WARN+skip and continue; failing `test:a11y` → hard stop
+(optional missing a11y tooling → missing77 and continue; failing `test:a11y` → hard stop
 before the human gate; passing `test:a11y` → pass). The axe fixtures write a
-temporary `pipeline/gate-config.json` (`["axe"]`), backing up and restoring
+temporary fixture-harness `pipeline/gate-config.json` (`[{"name":"axe","required":false}]`), never editing
 any existing one on exit. Every failure/pending/decline
 case asserts the stubbed `gh` never received a `pr create` call. A pair of
 fixtures drives the real `System_Config/run_agent.py` path (a fake
@@ -293,8 +324,7 @@ entirely, so the context-packet opt-in wiring above can only be exercised
 this way — asserting the packet is absent from the coder prompt by default
 and present only with `AGENTIC_LIGHT_CONTEXT_PACKET=1`. A final seven
 fixtures (10a-10g) cover the `vpat-lint` gate via a temporary
-`pipeline/gate-config.json` (`["vpat-lint"]`, reusing the axe fixtures'
-backup/restore): no draft → WARN+skip and continue; a compliant draft →
+`pipeline/gate-config.json` (`[{"name":"vpat-lint","required":false}]` in an isolated current-source snapshot): no draft → missing77 and continue; a compliant draft →
 PASS and continue; four distinct rule violations (`iti_terms_only`,
 `no_supports_contradiction`, `automated_evidence_cap`, `structured_remarks`)
 each → hard stop before the human gate, with the stubbed `gh` never
@@ -318,11 +348,80 @@ contains every provenance header (`# Agentic Light Context Packet`,
 |---|---|
 | `run.py` | Main orchestrator, flow above |
 | `gate-config.json` | Optional; see "Gate configuration" above |
-| `lib/eslint_gate.py` | ESLint gate — WARN+skip or hard-stop |
-| `lib/playwright_gate.py` | Playwright E2E gate — WARN+skip or hard-stop |
-| `lib/axe_gate.py` | Accessibility gate — runs `test:a11y`/`a11y`, else WARN+skip |
-| `lib/vpat_lint_gate.py` | VPAT draft lint gate — 6 rules, else WARN+skip if no draft |
+| `lib/eslint_gate.py` | ESLint gate — explicit missing77 or hard-stop |
+| `lib/playwright_gate.py` | Playwright E2E gate — explicit missing77 or hard-stop |
+| `lib/axe_gate.py` | Accessibility gate — runs `test:a11y`/`a11y`, else explicit missing77 |
+| `lib/vpat_lint_gate.py` | VPAT draft lint gate — 6 rules, else explicit missing77 if no draft |
 | `lib/human_gate.py` | Renders summary/diff, blocks on `[y/N]` |
 | `lib/pr_create.py` | Guarded `gh pr create --draft` wrapper |
 | `test_pipeline.py` | Fixture tests — see Tests above |
 | `logs/` | One timestamped log per run (`<run-id>.log`) |
+
+## Boundary and approval contract v1
+
+Targets must have no staged, unstaged or untracked changes before branch/coder
+activity. Git hooks/fsmonitor are disabled and configured filters require review.
+Checks and approval bind base SHA, final HEAD/tree/branch, binary diff digest,
+all target files (including ignored outputs), local Git config and gate/harness
+policy digest. Every gate, approval and PR preflight rechecks that identity.
+The policy digest includes the diagnostic redactor and safe log append helper.
+The mode-0600 approval receipt records exact per-check outcome/reason/required
+status. Same-user code that can edit the harness can forge these local receipts;
+they prevent accidental stale approval, not hostile local administrator changes.
+
+Known gate strings are required. An object such as
+`{"name":"eslint","required":false}` makes a check optional. Missing tooling
+returns 77 and is recorded as missing, never passed. All other failures block.
+Empty gate arrays mean no application checks were requested.
+
+Repository/custom commands execute inside `lib/gate_runner.py`'s offline macOS
+Seatbelt policy. Source and Git are readonly; writes go only to private scratch
+(`AGENTIC_GATE_ARTIFACTS`). Reads allow target, adapters, narrow Python runtime
+and fixed system/Homebrew runtime roots; user configuration/credentials are absent
+from the environment and outside allowed read roots. Network and Mach IPC are
+denied. Windows/Linux and missing/denied sandbox installation block with no host
+fallback. ESLint/Playwright fallback uses installed project binaries only.
+`npm run` retains its `pre`/`post` lifecycle hooks (`ignore-scripts=false`),
+and any failing hook blocks the gate. Those hooks run under the same boundary;
+package acquisition stays offline and the harness does not install dependencies.
+Node/npm startup may read the exact page-size and OS-identity sysctls required
+by `getpagesize`/`uname`; the policy grants no general sysctl access.
+Browser e2e requiring loopback, cached user browser installs or IPC needs a future
+reviewed policy; current checks do not prove that integration works.
+
+Default command deadline is 300 seconds, output limit 1 MiB. Process groups receive
+TERM/KILL; cleanup uncertainty (125) latches guard retention for all gate kinds.
+Setsid descendants retain the readonly/offline sandbox, but descendant reaping and
+SIGKILL recovery are not guaranteed. Ingest persists original source identity/mode evidence before permission changes;
+`System_Config/recovery.py --json` inspects it without changing state.
+
+`test_pipeline.py` snapshots CURRENT source and substitutes a fake boundary only
+for controlled fixture commands; it fakes providers/approval/PR. Native containment
+is separately tested by `python3 System_Config/test_gate_boundary.py --native`.
+Native acceptance includes actual npm lifecycle order and failing-hook propagation;
+a Node/npm runtime crash is a failed check, not evidence that project hooks passed.
+Live configuration, logs, index, HEAD and brain notes are never test destinations.
+
+Diagnostics pass through the shared bounded redactor before terminal or log
+writes, including relayed subprocess chunks and standalone native gate output.
+It suppresses recognized credentials and multiline private keys; records above
+64 KiB are omitted. Pattern matching cannot identify every possible secret.
+Approval prompts end with a newline so safe line buffering can show the prompt
+before waiting for TTY input. Tests exercise split chunks, UTF-8, oversized output
+and the prompt through a real PTY/pipe relay.
+
+Run logs use the POSIX safe append helper: nofollow, owned single-link regular
+files, pinned parent/file identities and mode 0600. The limits are 8 MiB per log
+and 256 KiB per append. A full or unsafe log blocks work; archival is manual,
+with no automatic truncation. Parent aliases are refused except exact root-owned
+macOS `/tmp` and `/var` aliases. Cooperative checks do not exclude hostile
+same-user filesystem races.
+
+Host Git operations disable hooks, fsmonitor, signing, external diff and textconv;
+active clean/smudge filters are refused before branch creation and again after
+coding. Ambient Git overrides are refused, and canonical Git show-toplevel must
+match the target. Legitimate worktree metadata may live outside the target and is
+written by trusted host Git; this is not gate source write permission. Target and
+harness directories must be disjoint. The optional user Node closure permits only
+an owned resolved `~/.nvm/versions/node/vX.Y.Z` runtime with its bin on private PATH;
+no home-wide access is granted. Same-user runtime tampering remains outside policy.

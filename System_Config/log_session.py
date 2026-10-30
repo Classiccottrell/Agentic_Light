@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """log_session.py — launcher-level session logger (no AI/LLM call; pure
 deterministic formatting/append). Python port of log_session.sh. Called once
-by pipeline/run.py after the coder step completes; deliberately independent
-of config.py (matches log_session.sh, which never sourced config.sh — it
-derives its own ROOT/BRAIN directly).
+by pipeline/run.py after the coder step completes. Shares config.py's brain
+writer lock with initialization, ingestion and Friday close-out.
 
 Usage: log_session.py --provider <name> --role <role> --status <exit-code> --reason <exit|timeout|signal|refused> [--note <path>]
        log_session.py --self-test
@@ -24,6 +23,8 @@ import sys
 import tempfile
 from datetime import date
 from pathlib import Path
+
+import config
 
 ROOT = Path(os.path.abspath(__file__)).parent.parent
 BRAIN = ROOT / "brain"
@@ -239,7 +240,15 @@ def main():
                 print(f"log_session.py: weekly note still missing at {note} after monday_init.py — skipping", file=sys.stderr)
                 return 0
 
-    append_session_line(note, args.provider, args.role, args.status, args.reason)
+    # Initialize before acquiring the non-reentrant lock because monday_init
+    # acquires the same lock. Recheck the note while holding it before append.
+    config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+    with config.acquire_lock(config.brain_writer_lock()) as held:
+        if not held:
+            print("log_session.py: brain writer busy — session append skipped", file=sys.stderr)
+            return 0
+        if note.is_file():
+            append_session_line(note, args.provider, args.role, args.status, args.reason)
     return 0
 
 

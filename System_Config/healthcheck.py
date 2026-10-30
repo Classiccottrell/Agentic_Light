@@ -479,7 +479,7 @@ def run(report):
         hits = config.looks_like_secret(f, shaped_only=False)
         if hits:
             secret_hits += 1
-            report.check("WARN", f"Possible secret: {rel}", hits[0][:120])
+            report.check("WARN", f"Possible secret: {rel}", json.dumps(hits[0], sort_keys=True))
     if secret_hits == 0:
         report.check("PASS", "Config secret scan", "no likely-exposed secrets in tracked config surface")
 

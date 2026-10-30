@@ -2,13 +2,16 @@
 """Suggest or apply conservative cross-links for a human context record."""
 import argparse
 import hashlib
+import os
 import re
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+import config
 from context_catalog import documents
-from context_validate import parse_frontmatter
+from context_validate import parse_frontmatter, read_context_text, safe_context_path
 
 STOP = {"about", "after", "again", "being", "could", "from", "have", "into", "that", "the", "this", "with", "when"}
 
@@ -36,9 +39,9 @@ def candidates(root, source):
 
 
 def session_record(root, source, accepted, rejected):
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     digest = hashlib.sha1(str(source).encode()).hexdigest()[:8]
-    path = root / "brain" / "records" / "sessions" / f"curation-{stamp}-{digest}.md"
+    path = safe_context_path(root, root / "brain" / "records" / "sessions" / f"curation-{stamp}-{digest}.md")
     rel = str(source.relative_to(root))
     lines = [
         "---", f"id: curation-{stamp.lower()}-{digest}", "type: session", "title: Context curation", "status: active", "scope: session",
@@ -47,17 +50,41 @@ def session_record(root, source, accepted, rejected):
         "## Unresolved", f"Rejected or review-needed: {', '.join(item['id'] for item in rejected) or 'none'}.", "",
     ]
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines), encoding="utf-8")
+    _replace_text(path, "\n".join(lines), 0o600)
+
+
+def _replace_text(path, text, mode):
+    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".curate-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(text)
+        os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
 
 
 def apply_links(source, accepted):
-    text = source.read_text(encoding="utf-8")
+    text = read_context_text(source)
     new_links = [f"- [[{item['id']}]]" for item in accepted if f"[[{item['id']}]]" not in text]
     if not new_links:
         return False
     suffix = "\n## Related Context\n" + "\n".join(new_links) + "\n"
-    source.write_text(text.rstrip() + suffix, encoding="utf-8")
+    mode = source.stat().st_mode & 0o777
+    _replace_text(source, text.rstrip() + suffix, mode)
     return True
+
+
+def apply_held(root, source):
+    """Internal operation; caller must own the non-reentrant brain writer lock."""
+    found = candidates(root, source)
+    accepted = [item for item in found if item["confidence"] == "high"]
+    rejected = [item for item in found if item["confidence"] != "high"]
+    changed = apply_links(source, accepted)
+    session_record(root, source, accepted, rejected)
+    print(f"context_curate: applied={len(accepted)} changed={'yes' if changed else 'no'} review={len(rejected)}")
+    return 0
 
 
 def main():
@@ -70,18 +97,30 @@ def main():
     mode.add_argument("--review", action="store_true")
     args = parser.parse_args()
     root = args.root.resolve()
-    source = args.path.resolve()
+    try:
+        source = safe_context_path(root, args.path)
+        relative = source.relative_to(root)
+        if (source.suffix != ".md" or len(relative.parts) < 3
+                or relative.parts[:2] not in (("brain", "records"), ("brain", "wiki"), ("brain", "weekly_logs"))):
+            raise ValueError("curation requires a brain record, wiki page or weekly log")
+        # Validate the audit destination before any source edit as well.
+        safe_context_path(root, root / "brain" / "records" / "sessions")
+        read_context_text(source)
+    except (OSError, ValueError, UnicodeError) as exc:
+        print(f"context_curate: unsafe source or session path: {exc}", file=sys.stderr)
+        return 1
     found = candidates(root, source)
     if args.suggest or args.review:
         for item in found:
             print(f"{item['confidence']}\t{item['id']}\t{item['title']}\t{','.join(item['overlap'])}")
         return 0
-    accepted = [item for item in found if item["confidence"] == "high"]
-    rejected = [item for item in found if item["confidence"] != "high"]
-    changed = apply_links(source, accepted)
-    session_record(root, source, accepted, rejected)
-    print(f"context_curate: applied={len(accepted)} changed={'yes' if changed else 'no'} review={len(rejected)}")
-    return 0
+    lock = safe_context_path(root, root / "System_Config/logs/brain-writer.lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    with config.acquire_lock(lock) as held:
+        if not held:
+            print("context_curate: brain writer busy; no changes", file=sys.stderr)
+            return 1
+        return apply_held(root, source)
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from context_validate import LINK_RE, parse_frontmatter, record_paths, validate
+from context_validate import LINK_RE, parse_frontmatter, record_paths, safe_context_path, validate
 
 
 def excerpt(body, limit=280):
@@ -29,7 +29,11 @@ def documents(root):
         if path in seen or not path.is_file():
             continue
         seen.add(path)
-        meta, body = parse_frontmatter(path)
+        try:
+            path = safe_context_path(root, path)
+            meta, body = parse_frontmatter(path)
+        except (OSError, ValueError, UnicodeError):
+            continue
         rel = str(path.relative_to(root))
         kind = str(meta.get("type") or ("wiki" if "/wiki/" in rel else "session"))
         found.append({

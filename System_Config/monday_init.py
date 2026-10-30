@@ -189,7 +189,7 @@ def run(dry_run=False, today=None):
         return 0
 
     log_dir.mkdir(parents=True, exist_ok=True)
-    lock_dir = log_dir / "monday_init.lock"
+    lock_dir = config.brain_writer_lock()
     with config.acquire_lock(lock_dir, max_age=600) as held:
         if not held:
             print(f"[monday_init] another run holds {lock_dir} — skipping", file=sys.stderr)

@@ -11,6 +11,11 @@ the real terminal (sys.stdin.isatty(), input).
 """
 import argparse
 import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent.parent
+sys.path.insert(0, str(ROOT / "System_Config"))
+from diagnostic_redaction import redact_text
 
 
 def decide(is_tty, read_line):
@@ -21,8 +26,7 @@ def decide(is_tty, read_line):
     bash's `read -r || REPLY=""`."""
     if not is_tty:
         return 2
-    print("Approve and create PR? [y/N]: ", end="")
-    sys.stdout.flush()
+    print("Approve and create PR? [y/N]:", flush=True)
     try:
         reply = read_line()
     except EOFError:
@@ -48,7 +52,7 @@ def main():
     print(" Human Gate — review before PR creation")
     print("=" * 50)
     print()
-    print(summary or "<no summary provided>")
+    print(redact_text(summary or "<no summary provided>"), end="")
     print()
     print("=" * 50)
 

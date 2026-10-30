@@ -142,7 +142,7 @@ def build_roles_block(agents):
             + a['risk'] + ' | `' + a['rel'] + '` |'
         )
     table = (
-        '| Role | Stated scope (from frontmatter `description`) | Granted tools | Risk flags | Source |\n'
+        '| Role | Stated scope (from frontmatter `description`) | Declared tools | Risk flags | Source |\n'
         '|---|---|---|---|---|\n' + '\n'.join(rows)
     )
     if not role_notes:
@@ -249,21 +249,55 @@ actually do, and what requires a human's own explicit sign-off before it
 ships?** It documents the mechanism `pipeline/run.py` already enforces; it
 does not add new mechanism.
 
+## Agent Coordination
+
+Read [AGENT_COORDINATION.md](AGENT_COORDINATION.md) before taking ownership,
+editing in parallel or handing work to another assistant. Use one task lead,
+explicit file ownership and handoffs with exact checks and blockers. Preserve
+existing changes and follow the same repository approval gates across the
+providers this harness already enables.
+The pipeline checks that the agreement is readable before target work and
+prepends its exact text to the normal provider coder prompt ahead of task and
+reference context. Provider configuration and custom-coder arguments are unchanged.
+
+## Execution and evidence contract
+
+Pipeline v1 gates execute offline inside macOS Seatbelt with readonly source/Git
+and private scratch writes only. Missing/denied boundary blocks; Linux/Windows
+have no supported gate backend. Browser/Mach/loopback e2e policy is not yet
+implemented, so authoritative application e2e remains blocked when it needs those
+capabilities. No unpinned tool acquisition is performed. Role text is not an OS
+grant. Managed Git disables hooks, fsmonitor, signing and executable diff callbacks,
+rejects active filters/ambient redirection and validates the canonical target.
+
+Checks and approval bind base/HEAD/tree, all target files, local Git config and
+executable harness policy. Any later mutation invalidates the receipt; receipts
+are local accident protection, not authenticated against same-user harness edits.
+Required missing checks block; optional missing outcomes retain a reason. Empty
+configured gate lists represent zero checks, never an application QA claim.
+
+Ingest accepts bounded readonly JSON proposals for Claude on POSIX; other
+providers are unsupported for this mode. Deterministic code preserves existing
+text and writes/verifies wiki, index, weekly evidence and manifest before recording success.
+Started journals require deliberate recovery; multi-file atomicity and automatic
+source-mode restoration after SIGKILL are not automatic; a durable identity/mode
+inventory and readonly recovery inspector support deliberate manual recovery.
+
 ## 1. Per-Role Scope
 
 Pulled from each role file's own frontmatter (`description` + `tools` +
-`risk`) in `agents/`. This is the actual grant, not a paraphrase — see the
+`risk`) in `agents/`. These are intended role instructions, not runtime grants — see the
 linked file for the full rules each role also follows (context discipline,
 response style, hand-off targets).
 
-`tools` is what a role *can* call; `risk` is its declared blast radius.
+`tools` declares intended calls; provider flags and the active session control actual capabilities. `risk` declares intended scope.
 **Risk flags** lists the flags set to `true` out of `read-only`,
 `destructive` (may delete or overwrite existing work), `idempotent` (a
 re-run with the same inputs leaves the same end state), and
 `external-side-effects` (may act outside the workspace, e.g. open a PR);
 `none` means all four are `false` — a writing, additive, local role.
 `System_Config/preset_audit.py` enforces that every role declares all four
-and that they agree with its `tools` grant.
+and that they agree with its `tools` declaration.
 
 <!-- gen:roles-start -->
 {roles_block}
@@ -297,9 +331,8 @@ pipeline, enforced structurally, not by convention:
   — a failed gate, a declined human gate, a pending non-interactive gate —
   hard-stops before this step; see `pipeline/README.md`'s "Halt-on-failure
   guarantee" and "Human Gate exit codes".
-- Every configured gate (ESLint/Playwright/axe, or the fork's own
-  `gate-config.json` list — see §4 below) must pass, or be skipped via its
-  own documented no-op condition, **before** the human ever sees the diff.
+- Every required gate (ESLint/Playwright/axe, or the fork's own
+  `gate-config.json` list — see §4 below) must pass. Only explicitly optional checks may return missing (77), **before** the human ever sees the diff.
   A failing gate is a hard stop, not a warning shown alongside the PR.
 
 ## 3. Audit Trail — What Gets Logged, and Where

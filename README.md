@@ -3,7 +3,7 @@
 A lightweight, provider-agnostic template for building a small dev-agent
 harness. It supports Claude, Gemini (`agy` or `gemini`), Codex, and Ollama,
 with no background service, scheduler, or retry queue — everything here runs
-by hand. It ships as a generic fork with all 6 agent roles and no gates; you
+by hand. It ships as a generic fork with all 6 agent roles and default required lint/e2e gates; you
 run `specialize.py` once to turn it into a specific harness (a CLI-tool
 harness, a design harness, a WCAG-review harness, etc.) for the project you
 actually need it for. It also bundles a second-brain (plain markdown +
@@ -86,7 +86,7 @@ coder prompt) → coder step (one provider, foreground, no retry) → gates
 `playwright`, `axe`, or a `custom` script; falls back to the hardcoded
 eslint+playwright pair on an unspecialized fork) → human approval gate
 (`[y/N]` on the committed diff) → `gh pr create --draft`. Every gate must
-pass (or WARN-skip when the target repo has no lint/e2e/a11y setup) before the
+pass; only an explicitly optional check may skip missing tooling before the
 diff is ever shown to a human. See `pipeline/README.md` for the full
 contract (concurrency lock, exit codes, WARN-vs-hard-stop rules).
 
@@ -108,6 +108,13 @@ writes `microsite/status.json`/`status.js`, which `health.html` and
 `dashboard.html` both render.
 
 ## Governance
+
+Read [AGENT_COORDINATION.md](AGENT_COORDINATION.md) before sharing a task across
+assistants: agree on one lead and file ownership, preserve existing work, hand off
+exact checks and blockers, and follow the same repository approval gates. The
+agreement applies to the providers already enabled in this harness.
+The pipeline checks that it is readable before target work and includes it in the
+normal provider coder prompt ahead of task and reference context.
 
 `GOVERNANCE.md` (repo root, generated — `python3 System_Config/gen_governance.py`)
 is where "what can an agent here actually do, and what needs my sign-off"
@@ -149,3 +156,32 @@ inject skill guidance into the coder prompt. Restricted to
 - `microsite/README.md` — page structure, regeneration commands
 - `brain/README.md` — vault layout, ingestion, semantic search
 - `CLAUDE.md` — full command list and directory map (provider-neutral orchestrator context)
+
+## Verification and supported execution
+
+Run `python3 System_Config/verify.py --report /private/tmp/agentic-verification.json`
+for conformance contract v1 against a disposable copy of the current source,
+including dirty/untracked code and excluding credentials, personal brain data,
+logs and dependencies. Provider/approval/PR/network behavior is faked. The JSON
+report records platform, source digest, exact commands, failures and explicit skips.
+`--native` additionally requires real macOS offline boundary tests. The checked-in workflow targets
+macOS/Linux source checks and macOS native containment, with Windows source-only
+checks. The workflow has not run here; unattended Windows execution is unsupported.
+
+Gate execution supports an offline macOS Seatbelt policy only: readonly target
+(including Git), private scratch output via `AGENTIC_GATE_ARTIFACTS`, no network or
+Mach IPC, and explicit system/runtime reads. Missing/denied containment blocks
+execution; Linux/Windows have no supported backend. Browser e2e needing local
+servers/browser IPC is currently blocked pending a separately reviewed policy.
+No host fallback or package acquisition occurs. Required missing checks block;
+use `{ "name": "axe", "required": false }` only for intentionally optional work.
+The workspace named production QA/manager/independent review remains required.
+
+Ingestion uses readonly JSON proposals (Claude on POSIX only), followed by
+trusted deterministic wiki/index/weekly writes. Codex/Gemini/Ollama proposal mode refuses
+without retrying the selected provider. `--dry-run` creates no logs, lock, folder,
+manifest or permission change. Incomplete `System_Config/logs/ingest-transaction.json`
+blocks retries; quiesce writers and inspect exact original/expected identities
+before deliberate manual recovery. Multi-file writes have per-file atomicity;
+source-mode recovery after SIGKILL is manual using durable original identity/mode
+evidence and the readonly `System_Config/recovery.py --json` inspector.

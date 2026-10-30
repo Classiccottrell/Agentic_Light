@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 import zlib
+import hashlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -21,9 +22,14 @@ import config              # noqa: E402  resolve_agent_provider(), acquire_lock(
 import run_agent as ra     # noqa: E402  run_agent()
 import route_skill         # noqa: E402  route() — imported and called directly, not subprocessed (nothing overrides it via env var)
 import context_packet      # noqa: E402  build_packet() — same reasoning
+import diagnostic_redaction
+import safe_log
 
 PIPELINE_DIR = ROOT / "pipeline"
 LIB = PIPELINE_DIR / "lib"
+sys.path.insert(0, str(LIB))
+import run_identity
+import gate_runner
 
 GATE_MODULES = {
     "eslint": "eslint_gate.py",
@@ -34,36 +40,38 @@ GATE_MODULES = {
 
 
 class Tee:
-    """Swapped onto sys.stdout/sys.stderr for _run()'s duration — mirrors
-    bash's `exec > >(tee -a "$RUN_LOG") 2>&1` for THIS script's own text
-    output. Subprocess children (gates, human_gate, pr_create) inherit the
-    real fd directly and are NOT captured into RUN_LOG this way — a small,
-    documented fidelity gap vs. bash's fd-level redirect (which every child
-    inherited for free); doing a true OS-level fd tee was assessed as out of
-    scope/risk for this port. The coder's own transcript IS captured (see
-    run_agent.run_agent()'s `log=` parameter, a direct file redirect,
-    independent of this class)."""
+    """Sanitize bounded records before either terminal or binary log writes."""
 
     def __init__(self, log_f, real_stream):
         self._log_f = log_f
         self._real = real_stream
+        self._writer = diagnostic_redaction.RedactingWriter(self._emit)
+
+    def _emit(self, data):
+        self._real.write(data.decode("utf-8", errors="replace"))
+        self._real.flush()
+        self._log_f.write(data)
+        self._log_f.flush()
 
     def write(self, text):
-        self._real.write(text)
-        self._real.flush()  # avoid buffering skew against subprocess children writing to the same inherited fd
-        self._log_f.write(text.encode("utf-8", errors="replace"))
-        self._log_f.flush()
+        data = text if isinstance(text, bytes) else text.encode("utf-8", errors="replace")
+        self._writer.write(data)
+        return len(text)
 
     def flush(self):
+        self._writer.flush()
         self._real.flush()
         self._log_f.flush()
+
+    def finish(self):
+        self._writer.finish()
 
     def isatty(self):
         return self._real.isatty()
 
     @property
     def buffer(self):
-        return self._real.buffer
+        return self
 
     @property
     def log_f(self):
@@ -79,30 +87,53 @@ def _child_env():
 
 
 def _spawn(argv, cwd=None):
-    """Spawn argv and return its exit code. When sys.stdout is a Tee (the
-    normal case inside _run_body — see main()/_run()), relays the child's
-    combined stdout+stderr into RUN_LOG in byte chunks (not line-oriented —
-    a line relay would swallow/delay human_gate.py's no-trailing-newline
-    prompt text) so gate verdicts, the human-gate diff, and pr_create's own
-    output all land in the log, matching bash's `exec > >(tee)` behavior for
-    every child (see the Tee docstring's note on why that isn't automatic
-    here). Stdin is left inherited throughout, so human_gate.py's
-    interactive TTY prompt still works. Falls back to a plain, fd-inherited
-    subprocess.run when sys.stdout isn't a Tee (e.g. a future caller outside
-    _run_body) — same observable behavior as before this relay existed."""
+    """Relay available bytes through redaction; stdin remains the user's TTY.
+
+    Interactive children must newline-terminate their prompts. Reading available
+    bytes avoids waiting for a 4096-byte buffer while the child waits for input.
+    """
+    config.require_clean_process_state()
     env = _child_env()
     cwd_str = str(cwd) if cwd else None
-    if not isinstance(sys.stdout, Tee):
-        return subprocess.run(argv, cwd=cwd_str, encoding="utf-8", env=env).returncode
-    proc = subprocess.Popen(argv, cwd=cwd_str, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    real_buffer = sys.stdout.buffer
-    log_f = sys.stdout.log_f
-    for chunk in iter(lambda: proc.stdout.read(4096), b""):
-        real_buffer.write(chunk)
-        real_buffer.flush()
-        log_f.write(chunk)
-        log_f.flush()
-    proc.wait()
+    proc = subprocess.Popen(argv, cwd=cwd_str, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            start_new_session=True)
+    def emit(data):
+        sys.stdout.write(data.decode("utf-8", errors="replace"))
+        sys.stdout.flush()
+    writer = diagnostic_redaction.RedactingWriter(emit)
+    interrupted = True
+    try:
+        for chunk in iter(lambda: os.read(proc.stdout.fileno(), 4096), b""):
+            writer.write(chunk)
+        writer.finish()
+        proc.wait()
+        interrupted = False
+    finally:
+        uncertain = interrupted or proc.returncode == 125
+        def retain_guards():
+            try:
+                config.mark_process_cleanup_failed("helper interrupted or cleanup unconfirmed")
+            except BaseException:
+                # The latch is set before its diagnostic write, which can fail.
+                pass
+        if uncertain:
+            retain_guards()
+        try:
+            clean = gate_runner._cleanup(proc, expected_completion=not interrupted)
+        except BaseException:
+            clean = False
+        if not clean:
+            uncertain = True
+            retain_guards()
+        try:
+            proc.stdout.close()
+        except BaseException:
+            uncertain = True
+            retain_guards()
+        # An interrupted adapter may have started a nested session. Killing
+        # this helper group alone cannot prove those descendants stopped.
+        if uncertain:
+            raise config.CleanupIncomplete("helper cleanup unconfirmed; retain guards and inspect descendants")
     return proc.returncode
 
 
@@ -139,18 +170,31 @@ def run_custom_gate(gate, target_repo):
         print(f"FAILED: custom gate script escapes target repo: {gate['script']} (resolved: {script_p})")
         return 1
     print(f"-> custom gate: {gate['script']}")
-    return _dispatch(script_p, gate.get("args", []), cwd=cwd_p)
+    return _contained_dispatch(script_p, gate.get("args", []), target_repo, cwd=cwd_p)
+
+
+def _contained_dispatch(script, args, target, cwd=None):
+    script = Path(script)
+    argv = [sys.executable, str(script), *args] if script.suffix == ".py" else [str(script), *args]
+    status, output = gate_runner.run(argv, cwd or target, roots=[target])
+    if status == 125:
+        config.mark_process_cleanup_failed("gate cleanup unconfirmed")
+        raise config.CleanupIncomplete("gate cleanup unconfirmed")
+    print(output, end="")
+    return status
 
 
 def run_gate(gate, n, target_repo):
     """gate is a known gate name (str) or a custom-gate dict. Returns the
     gate's exit code."""
+    if isinstance(gate, dict) and gate.get("name") != "custom":
+        gate = gate["name"]
     if isinstance(gate, str):
         label = {"eslint": "ESLint gate", "playwright": "Playwright E2E gate",
                   "axe": "Accessibility (axe) gate", "vpat-lint": "VPAT draft lint gate"}[gate]
         print(f"-> [gate {n}] {label}")
         script = LIB / GATE_MODULES[gate]
-        return _dispatch(script, [str(target_repo)])
+        return _contained_dispatch(script, [str(target_repo)], target_repo) if gate == "vpat-lint" else _dispatch(script, [str(target_repo)])
     print(f"-> [gate {n}] custom gate: {gate.get('script')}")
     return run_custom_gate(gate, target_repo)
 
@@ -192,6 +236,10 @@ def validate_gate_config(gate_config_path, schema_path):
                 raise ValueError(f"FAILED: pipeline/gate-config.json gates[{i}] unknown gate name {gate!r} (expected one of {known} or a custom object)")
             continue
         if isinstance(gate, dict):
+            if not isinstance(gate.get("required", True), bool):
+                raise ValueError("FAILED: gate required must be boolean")
+            if gate.get("name") in known and set(gate) <= {"name", "required"}:
+                continue
             if gate.get("name") != "custom":
                 raise ValueError(f'FAILED: pipeline/gate-config.json gates[{i}] object gate must have "name": "custom"')
             script = gate.get("script")
@@ -203,7 +251,7 @@ def validate_gate_config(gate_config_path, schema_path):
             args = gate.get("args", [])
             if not isinstance(args, list) or not all(isinstance(a, str) for a in args):
                 raise ValueError(f'FAILED: pipeline/gate-config.json gates[{i}] custom gate "args" must be an array of strings')
-            extra = set(gate.keys()) - {"name", "script", "cwd", "args"}
+            extra = set(gate.keys()) - {"name", "script", "cwd", "args", "required"}
             if extra:
                 raise ValueError(f"FAILED: pipeline/gate-config.json gates[{i}] custom gate has unknown fields: {sorted(extra)}")
             continue
@@ -256,7 +304,7 @@ def _run(task_desc, target_repo):
     run_log_path = PIPELINE_DIR / "logs" / f"{run_id}.log"
     branch_name = f"agentic-light/{run_id}"
 
-    log_f = open(run_log_path, "ab")
+    log_f = safe_log.open_log(run_log_path, "ab")
     real_stdout, real_stderr = sys.stdout, sys.stderr
     tee = Tee(log_f, real_stdout)
     sys.stdout = tee
@@ -264,8 +312,17 @@ def _run(task_desc, target_repo):
     try:
         return _run_body(task_desc, target_repo, run_id, run_log_path, branch_name)
     finally:
-        sys.stdout, sys.stderr = real_stdout, real_stderr
-        log_f.close()
+        try:
+            sys.stdout.finish()
+            sys.stderr.finish()
+            log_f.close()
+        except BaseException as exc:
+            try:
+                config.mark_process_cleanup_failed("diagnostic sink finalization failed")
+            finally:
+                raise config.CleanupIncomplete("diagnostic sink failed; retain guards and inspect descendants") from exc
+        finally:
+            sys.stdout, sys.stderr = real_stdout, real_stderr
 
 
 def _run_body(task_desc, target_repo, run_id, run_log_path, branch_name):
@@ -277,6 +334,19 @@ def _run_body(task_desc, target_repo, run_id, run_log_path, branch_name):
     print(" Log:         " + str(run_log_path))
     print("=" * 50)
     print()
+
+    # Harness rules must reach providers running in an external target's cwd.
+    try:
+        coordination_text = (ROOT / "AGENT_COORDINATION.md").read_text(encoding="utf-8")
+        if not coordination_text.strip():
+            raise ValueError("empty agreement")
+    except (OSError, UnicodeError, ValueError):
+        print("FAILED: restore a readable, non-empty UTF-8 AGENT_COORDINATION.md in the harness root before running the pipeline.")
+        return 1
+
+    if target_repo == ROOT or target_repo in ROOT.parents or ROOT in target_repo.parents:
+        print("FAILED: target repository overlaps the harness; use a disjoint checkout")
+        return 1
 
     # Gate-config validation up front — before anything runs.
     gate_config_path = PIPELINE_DIR / "gate-config.json"
@@ -306,15 +376,27 @@ def _run_body(task_desc, target_repo, run_id, run_log_path, branch_name):
         print("FAILED: git not found on PATH")
         return 1
 
+    safe_git = [git, "--no-pager", "-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor=false", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]
+    try:
+        run_identity.preflight(target_repo)
+    except (ValueError, subprocess.CalledProcessError) as exc:
+        print("FAILED: Git executable filter preflight refused: " + str(exc))
+        return 1
     print("-> [1] Code patch step")
-    staged = subprocess.run([git, "-C", str(target_repo), "diff", "--cached", "--quiet"], encoding="utf-8")
-    if staged.returncode != 0:
-        print(f"FAILED: {target_repo} has staged changes before the pipeline started — refusing to run. Commit or unstage them first; this pipeline assumes a clean index so its own rollback/commit steps don't touch changes it doesn't own.")
+    ownership = subprocess.run([*safe_git, "-C", str(target_repo), "status", "--porcelain=v1", "--untracked-files=all"], capture_output=True, encoding="utf-8")
+    if ownership.returncode != 0 or ownership.stdout.strip():
+        print(f"FAILED: {target_repo} has existing staged, unstaged or untracked changes before the pipeline started — refusing to run. Commit or unstage them first; this pipeline assumes a clean index so its own rollback/commit steps don't touch changes it doesn't own.")
         return 1
 
+    try:
+        publication = run_identity.publication_plan(target_repo)
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        print("FAILED: publication destination/base preflight refused: " + str(exc))
+        return 1
+    base_sha = publication["base_sha"]
     print(f"  creating feature branch: {branch_name}")
-    branch = subprocess.run([git, "-C", str(target_repo), "checkout", "-b", branch_name], encoding="utf-8")
-    if branch.returncode != 0:
+    branch_rc = _spawn([*safe_git, "-C", str(target_repo), "checkout", "-b", branch_name])
+    if branch_rc != 0:
         print(f"FAILED: could not create feature branch {branch_name} in {target_repo}")
         return 1
 
@@ -371,24 +453,30 @@ def _run_body(task_desc, target_repo, run_id, run_log_path, branch_name):
             prompt = f"Relevant skill guidance:\n{skill_context}\n{prompt}"
         if context_packet_text:
             prompt = f"Resume context packet:\n{context_packet_text}\n\n{prompt}"
+        prompt = f"Harness coordination rules (AGENT_COORDINATION.md):\n{coordination_text}\n\nTask and reference context:\n{prompt}"
         coder_rc = ra.run_agent(prompt, log=str(run_log_path), brain=str(target_repo))
         coder_provider = config.AGENT_PROVIDER or "unknown"
 
-    subprocess.run([sys.executable, str(ROOT / "System_Config" / "log_session.py"),
+    _spawn([sys.executable, str(ROOT / "System_Config" / "log_session.py"),
                      "--provider", coder_provider, "--role", "coder",
-                     "--status", str(coder_rc), "--reason", reason_for_status(coder_rc, coder_provider)],
-                    env=_child_env())
+                     "--status", str(coder_rc), "--reason", reason_for_status(coder_rc, coder_provider)])
 
     if coder_rc != 0:
         print(f"FAILED: code patch step (coder exited {coder_rc})")
         return 1
 
+    try:
+        run_identity.preflight(target_repo)
+    except (ValueError, subprocess.CalledProcessError) as exc:
+        print("FAILED: coder activated an executable Git filter: " + str(exc))
+        return 1
+
     print("  staging coder's changes")
-    add = subprocess.run([git, "-C", str(target_repo), "add", "-A"], encoding="utf-8")
-    if add.returncode != 0:
+    add_rc = _spawn([*safe_git, "-C", str(target_repo), "add", "-A"])
+    if add_rc != 0:
         print(f"FAILED: could not stage coder's changes in {target_repo}")
         return 1
-    diff_proc = subprocess.run([git, "-C", str(target_repo), "diff", "--cached"], capture_output=True, encoding="utf-8", errors="replace")
+    diff_proc = subprocess.run([*safe_git, "-C", str(target_repo), "diff", "--no-ext-diff", "--no-textconv", "--cached"], capture_output=True, encoding="utf-8", errors="replace")
     diff = diff_proc.stdout or ""
     if not diff.strip():
         print("FAILED: code patch step produced no changes — nothing to commit, no PR will be created")
@@ -403,42 +491,52 @@ def _run_body(task_desc, target_repo, run_id, run_log_path, branch_name):
     if secret_hits:
         print("FAILED: likely secret detected in staged changes — refusing to commit.")
         print(f"  match: {secret_hits[0]}")
-        subprocess.run([git, "-C", str(target_repo), "reset", "-q"], encoding="utf-8")
+        _spawn([*safe_git, "-C", str(target_repo), "reset", "-q"])
         return 1
 
     print("  committing coder's changes")
-    commit = subprocess.run([git, "-C", str(target_repo), "commit", "-q", "-m", f"Agentic Light: {task_desc}"], encoding="utf-8")
-    if commit.returncode != 0:
+    commit_rc = _spawn([*safe_git, "-C", str(target_repo), "commit", "-q", "-m", f"Agentic Light: {task_desc}"])
+    if commit_rc != 0:
         print(f"FAILED: could not commit coder's changes in {target_repo}")
         return 1
     print("  code patch step complete")
     print()
 
-    # Gates — hard stop, no further steps, on any gate failure.
-    if gates_from_config is not None:
-        print("-> [2] Gates (from pipeline/gate-config.json)")
-        for n, gate in enumerate(gates_from_config, start=1):
-            rc = run_gate(gate, n, target_repo)
-            if rc != 0:
-                label = gate if isinstance(gate, str) else "custom"
-                print(f"FAILED: gate {n} ({label}) — halting, no further steps, no PR will be created")
-                return 1
-            print()
-    else:
-        print("-> [2] Gates (no gate-config.json found — using default eslint+playwright)")
-        if run_gate("eslint", 1, target_repo) != 0:
-            print("FAILED: ESLint gate — halting, no further steps, no PR will be created")
+    # Freeze the exact artifact and executable policy before any check.
+    try:
+        identity = run_identity.capture(target_repo, base_sha, ROOT, publication)
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        print("FAILED: publication identity changed: " + str(exc))
+        return 1
+    outcomes = []
+    gates = gates_from_config if gates_from_config is not None else ["eslint", "playwright"]
+    print("-> [2] Configured checks")
+    for n, gate in enumerate(gates, 1):
+        required = isinstance(gate, str) or gate.get("required", True)
+        status = run_gate(gate, n, target_repo)
+        if status == 125:
+            config.mark_process_cleanup_failed("gate cleanup unconfirmed")
+            raise config.CleanupIncomplete("gate cleanup unconfirmed")
+        outcome = {"gate": gate, "required": required,
+                   "outcome": "pass" if status == 0 else "missing" if status == 77 else "fail",
+                   "reason": "executed" if status == 0 else "tooling unavailable" if status == 77 else "execution failed",
+                   "exit": status}
+        outcomes.append(outcome)
+        try:
+            run_identity.verify(identity, ROOT)
+        except ValueError as exc:
+            print("FAILED: " + str(exc))
             return 1
-        print()
-        if run_gate("playwright", 2, target_repo) != 0:
-            print("FAILED: Playwright gate — halting, no further steps, no PR will be created")
+        if status != 0 and not (status == 77 and not required):
+            print(f"FAILED: gate {n}; required checks cannot skip, no PR will be created")
             return 1
-        print()
+    diff = subprocess.run([*safe_git, "-C", str(target_repo), "diff", "--no-ext-diff", "--no-textconv", "--binary", base_sha, "HEAD"],
+                          capture_output=True, encoding="utf-8", check=True).stdout
 
     # Human Gate — blocks on TTY y/N; never auto-approves.
     print("-> [3] Human gate")
     summary = (f"Task: {task_desc}\nTarget repo: {target_repo}\nBranch:      {branch_name}\n"
-               "Gates: passed/skipped (see log above)\n\n"
+               f"Identity: {json.dumps(identity, sort_keys=True)}\nChecks: {json.dumps(outcomes, sort_keys=True)}\n\n"
                f"--- diff (already committed to {branch_name} in step 1) ---\n{diff or '<no diff available>'}")
 
     human_gate_cmd = LIB / "human_gate.py"
@@ -451,6 +549,15 @@ def _run_body(task_desc, target_repo, run_id, run_log_path, branch_name):
     gate_rc = _dispatch(human_gate_cmd, [summary])
 
     if gate_rc == 0:
+        try:
+            run_identity.verify(identity, ROOT)
+        except ValueError as exc:
+            print("FAILED: " + str(exc))
+            return 1
+        receipt_path = run_log_path.with_suffix(".approval.json")
+        fd = os.open(receipt_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(run_identity.approved_receipt(identity, outcomes), handle, sort_keys=True)
         print("  human gate: APPROVED")
     elif gate_rc == 2:
         print("PENDING: human gate awaiting interactive review — exiting without creating a PR")
@@ -470,7 +577,11 @@ def _run_body(task_desc, target_repo, run_id, run_log_path, branch_name):
     print("-> [4] PR creation")
     # --confirmed must be the LAST argv element — see pr_create.py's module
     # docstring on the argparse chunk-matching quirk this order avoids.
-    pr_rc = _dispatch(LIB / "pr_create.py", [str(target_repo), task_desc, "--confirmed"])
+    pr_rc = _dispatch(LIB / "pr_create.py", [str(target_repo), task_desc, "--approval-record", str(receipt_path), "--confirmed"])
+    if pr_rc == 125:
+        config.mark_process_cleanup_failed("publication cleanup unconfirmed")
+        print("FAILED: publication cleanup unconfirmed; writer guards retained")
+        return 125
     if pr_rc != 0:
         return pr_rc
     print()
