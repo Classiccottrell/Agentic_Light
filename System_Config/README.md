@@ -221,7 +221,14 @@ network request, global installation or background job runs automatically.
   task, target repository, run ID, branch, and pipeline log, it also writes
   one typed `brain/records/sessions/` record and links that record from the
   weekly line. `LOG_SESSION_RECORDS_DIR` provides the equivalent isolated
-  fixture destination. If
+  fixture destination. Record publication checks lexical ancestors, requires
+  owned single-link regular existing records/provenance logs and reads existing
+  records through the bounded identity-checked helper. Records are capped at
+  64 KiB and normalized metadata fields at 16 KiB each. A closed private temporary
+  is installed without replacing an existing or concurrently created human draft.
+  These cooperative checks do not provide a cross-vault mutex or protect against
+  hostile same-user directory races. Metadata rendering and legacy weekly-note
+  writes still require integration review. If
   `monday_init.py` fails or the note is still missing, it prints a warning
   to stderr and exits 0 (logging never fails the pipeline). Writes take the
   shared brain lock with a short wait (`BRAIN_LOCK_HOOK_WAIT`, default 5s).

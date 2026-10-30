@@ -50,6 +50,8 @@ SEP_RE = re.compile(r'^---\s*$')
 VALID_REASONS = ("exit", "timeout", "signal", "refused")
 SESSION_MARKER = "<!-- generated-session-record-v1 -->"
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+MAX_SESSION_RECORD_BYTES = 64 * 1024
+MAX_SESSION_FIELD_BYTES = 16 * 1024
 
 
 def _atomic_write(path, text):
@@ -102,6 +104,8 @@ def _now_str():
 
 
 def _single_line(value, field):
+    if len(str(value).encode("utf-8")) > MAX_SESSION_FIELD_BYTES:
+        raise ValueError(f"{field} exceeds limit")
     value = " ".join(str(value).split())
     if not value:
         raise ValueError(f"missing {field}")
@@ -109,7 +113,9 @@ def _single_line(value, field):
 
 
 def session_record_text(provider, role, status, reason, task, target_repo, run_id, branch, log_path, root=None):
+    from context_intake import checked_path, regular_file
     root = Path(root or ROOT)
+    checked_path(root, directory=True)
     provider = _single_line(provider, "provider")
     role = _single_line(role, "role")
     task = _single_line(task, "task")
@@ -121,8 +127,7 @@ def session_record_text(provider, role, status, reason, task, target_repo, run_i
         source = str(Path(log_path).resolve().relative_to(root.resolve()))
     except ValueError:
         raise ValueError("pipeline log must be inside the workspace")
-    if not (root / source).is_file():
-        raise ValueError("pipeline log unavailable")
+    regular_file(Path(log_path))
     today = date.today().isoformat()
     record_id = "session-" + run_id
     outcome = f"Coder exited {status} ({reason})."
@@ -140,19 +145,33 @@ def session_record_text(provider, role, status, reason, task, target_repo, run_i
 
 
 def write_session_record(provider, role, status, reason, task, target_repo, run_id, branch, log_path, root=None):
+    from context_intake import checked_path, read_snapshot
     root = Path(root or ROOT)
     record_id, text = session_record_text(provider, role, status, reason, task, target_repo, run_id, branch, log_path, root)
+    data = text.encode("utf-8")
+    if len(data) > MAX_SESSION_RECORD_BYTES:
+        raise ValueError("session record exceeds limit")
     records_dir = Path(os.environ.get("LOG_SESSION_RECORDS_DIR", root / "brain" / "records" / "sessions"))
     path = records_dir / (record_id + ".md")
+    checked_path(path.parent, directory=True, missing=True)
     path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        if path.is_file() and path.read_text(encoding="utf-8") == text:
+    checked_path(path.parent, directory=True)
+    if os.path.lexists(path):
+        if read_snapshot(path, MAX_SESSION_RECORD_BYTES) == data:
             return record_id
         raise ValueError("session record already exists")
-    with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as output:
-        output.write(text)
+    fd, temporary = tempfile.mkstemp(prefix=".session-record-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as output:
+            output.write(data)
+        # Publish a closed private file without replacing a concurrent human draft.
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            if read_snapshot(path, MAX_SESSION_RECORD_BYTES) != data:
+                raise ValueError("session record already exists")
+    finally:
+        Path(temporary).unlink(missing_ok=True)
     return record_id
 
 
@@ -211,6 +230,7 @@ def self_test():
     shutil.copy(ROOT / "System_Config" / "brain_lock.py", ws / "System_Config" / "brain_lock.py")
     shutil.copy(ROOT / "System_Config" / "context_cadence.py", ws / "System_Config" / "context_cadence.py")
     shutil.copy(ROOT / "System_Config" / "context_weekly.py", ws / "System_Config" / "context_weekly.py")
+    shutil.copy(ROOT / "System_Config" / "context_intake.py", ws / "System_Config" / "context_intake.py")
     (ws / "brain" / "weekly_logs" / "Weekly_Note_Template.md").write_text(
         "# W{{WEEK_NUM}} {{YEAR}} — TEMPLATE-MARKER\n---\n\n## Agent Sessions\n"
         "> Auto-appended after each launcher-completed session.\n\n---\n",
