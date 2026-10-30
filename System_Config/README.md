@@ -167,17 +167,19 @@ network request, global installation or background job runs automatically.
   their primary jobs. `CONTEXT_MEMPALACE_BIN` optionally refreshes a private
   local MemPalace index. `install_context_cadence.sh` installs the three macOS
   launchd jobs, and bootstrap offers the same opt-in installation.
-  Intake and weekly views audit lexical ancestors and reject user-controlled
+  Intake, weekly views and MemPalace staging audit lexical ancestors and reject user-controlled
   symlinks, hardlinks, special files and files owned by another user. Reads use
   bounded descriptors and verify identity/size/timestamps before returning data;
   directory redirects are checked before creating any weekly output. Limits:
   2 MiB manifests/generated intake files, 64 MiB per raw source, 512 sources and
-  128 MiB of initial source sizes per intake batch; weekly record scans stop at
+  128 MiB of initial source sizes per intake or MemPalace batch; weekly record scans stop at
   4096 directory entries, generated archives at 1 MiB and weekly notes at 128 KiB.
   Refused inputs require inspection; they are never silently truncated. These
   checks do not isolate malicious same-user directory races, impose aggregate
   resource quotas or make the multi-file weekly update transactional. External
-  vault lock coordination and MemPalace process/output limits still need review.
+  vault lock coordination and MemPalace descendant cleanup still need review.
+  Miner output is discarded rather than captured; each invocation has a
+  300-second direct-child deadline, without aggregate or process-tree limits.
 - **`brain_lock.py`** — one shared stdlib write lock for `brain/`, at
   `System_Config/logs/brain.lock.d` (PID file). Modes: skip → rc 1 for any
   existing lock; wait → bounded monotonic timeout, rc 2; config errors → rc 3.
