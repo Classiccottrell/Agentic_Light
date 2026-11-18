@@ -11,6 +11,17 @@ editing in parallel or handing work to another assistant. It governs task leads,
 file ownership, preservation of existing work, handoffs and shared approval gates
 for whichever providers this harness already enables.
 
+## Parallel Dispatch Ceiling
+
+At most **4 subagents run concurrently**. Each one carries its own context and
+cost, so a wide fan-out multiplies spend while the lead loses the ability to
+review results. Run larger jobs in waves of at most 4; do not use forks or
+resumes to get around the limit. Raising it needs the workspace owner's
+approval. **Documented guidance, not enforced here:** `run_agent.py` makes one
+provider call per run and `pipeline/run.py` holds a per-target lock, so the
+launcher never fans out and has no counting point to enforce a cap. Set any
+provider-side concurrency option to 4 or fewer.
+
 ## Build / Run
 
 Windows note: `python3` may not exist (or may be a Microsoft Store stub)

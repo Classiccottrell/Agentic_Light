@@ -109,6 +109,15 @@ typed session record. It delegates one bounded implementation attempt to the
 selected `coder` provider. Architect, QA, and manager roles are explicit
 human-orchestrated reviews, not hidden pipeline steps.
 
+**Fan-out ceiling: at most 4 subagents running concurrently.** Each concurrent
+agent carries its own context and cost, so a wide fan-out multiplies spend while
+the lead loses the ability to review results. Run larger jobs in waves of at
+most 4. The launcher does not enforce this: `run_agent.py` makes one provider
+call per run and `pipeline/run.py` holds a per-target lock, so neither fans out.
+The ceiling is documented guidance for provider sessions a human orchestrates;
+a provider that offers its own concurrency setting should be set to 4 or fewer.
+Raising it needs the workspace owner's approval.
+
 The typed session record and `pipeline/logs/<run-id>.log` are the
 provider-neutral handoff trail across providers and interrupted runs. A
 provider-specific hook may add a link or summary, but cannot replace either

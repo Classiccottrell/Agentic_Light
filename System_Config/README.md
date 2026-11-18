@@ -460,7 +460,8 @@ network request, global installation or background job runs automatically.
   `System_Config/agent-roster.json` + `pipeline/gate-config.json`, or
   "unspecialized fork" text if neither exists yet). Everything outside those
   two marker pairs — the human sign-off gate, the audit-trail/logging
-  section, the config-security section — is fixed policy prose maintained in
+  section, the config-security section, the 4-subagent fan-out ceiling in
+  "Delegation and handoff" — is fixed policy prose maintained in
   the script itself, describing mechanism that doesn't vary per fork. Same
   CLI shape as `gen_site.py`: bare (write), `--check` (exit 1 if stale),
   `--dry-run`. Stdlib-only Python 3.
