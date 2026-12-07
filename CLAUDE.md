@@ -40,7 +40,7 @@ command below.
 - `python3 System_Config/memory_index.py [--force]` — build/refresh the SQLite semantic-search cache over `brain/wiki/*.md` (stdlib + local Ollama embeddings; rebuildable, not source of truth).
 - `python3 System_Config/memory_search.py "<query>" [--top N] [--semantic]` — search the rebuildable local FTS cache; `--semantic` adds local Ollama embedding scores when available. Prints top matching `brain/wiki/` page paths to stdout.
 - `python3 System_Config/context_packet.py [query]` — print a bounded resume packet from the roadmap, active preset, latest dated weekly note, and deterministic keyword matches. Byte-exact truncation, not a character slice. `pipeline/run.py` prepends its output to the coder prompt opt-in only (`AGENTIC_LIGHT_CONTEXT_PACKET=1`, or automatically when the target repo is this workspace's own root) — never injected into an unrelated external target repo by default.
-- `python3 System_Config/context.py [--root ROOT] packet|validate|catalog|curate ...` — thin dispatcher to `context_packet.py`/`context_validate.py`/`context_catalog.py`/`context_curate.py` (the latter three already pure Python, untouched by this port).
+- `python3 System_Config/context.py [--root ROOT] packet|validate|catalog|curate|handoff ...` — dispatches to the corresponding context command. Handoff imports one explicit Workspace Template project and thread.
 - `python3 System_Config/test_context_packet.py` — fixture tests proving the packet respects a tiny `AGENTIC_LIGHT_CONTEXT_MAX_LINES`/`_MAX_BYTES` budget against dense multi-byte (em dash) content, and that the default budget preserves every provenance header.
 - `python3 System_Config/preset_audit.py` — validate preset role, gate, skill, and focused role-note contracts, including `design-harness`/`wcag-harness`'s `role_capabilities`/`role_handoff` overlays, plus every `agents/*.md`'s `risk:` frontmatter (`read_only`/`destructive`/`idempotent`/`external_side_effects`, consistent with `tools:`).
 - `python3 System_Config/white_label_check.py <fork> --name <name> --preset <preset>` — audit a pruned fork's identity, active role files, selected skills, and (via each generator's own `--check` mode) that generated output isn't stale, without modifying it.
@@ -88,7 +88,7 @@ Agentic_Light/
 │   ├── monday_init.py · friday_process.py · daily_ingest.py · run_agent.py · test_run_agent.py
 │   ├── context_collect.sh · context_collect.py · context_discover.py · context_intake.py · context_weekly.py · context_weekly_curate.py · context_auto_summary.py · context_mempalace.py · context_cadence.py
 │   ├── install_context_cadence.sh · test_context_cadence.py · test_context_collect.py · test_context_discover.py · test_context_intake.py · test_context_weekly.py · test_context_weekly_curate.py · test_context_auto_summary.py · test_context_mempalace.py · test_context_schedule.sh
-│   ├── log_session.py · test_session_spool.py · route_skill.py · context.py · context_packet.py · test_context_packet.py ·
+│   ├── log_session.py · test_session_spool.py · route_skill.py · context.py · context_packet.py · context_handoff.py · test_context_packet.py ·
 │   │   test_encoding.py
 │   ├── context_catalog.py · context_curate.py · context_validate.py · test_support.py (shared
 │   │   test-fixture helper, not a test itself)
