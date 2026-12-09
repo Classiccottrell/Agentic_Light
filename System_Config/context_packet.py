@@ -173,6 +173,10 @@ def main():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--root", default=None)
     parser.add_argument("--profile", default=None)
+    parser.add_argument("--handoff")
+    parser.add_argument("--project")
+    parser.add_argument("--thread")
+    parser.add_argument("--event")
     parser.add_argument("--query", default=None)
     parser.add_argument("--top", default=None)
     parser.add_argument("--max-lines", default=None)
@@ -197,8 +201,16 @@ def main():
     max_bytes = _positive_int(args.max_bytes or os.environ.get("AGENTIC_LIGHT_CONTEXT_MAX_BYTES"), 12000)
 
     try:
-        packet = build_packet(root, profile_name, profile_explicit, query, top, max_lines, max_bytes)
-    except RuntimeError as exc:
+        if args.handoff is not None:
+            if not args.project or not args.thread or profile_explicit or args.query or args.query_positional:
+                parser.error("--handoff takes an explicit --project and --thread, without a profile or query")
+            from context_handoff import packet as handoff_packet
+            packet = handoff_packet(root.resolve(), args.handoff, args.project, args.thread, args.event, max_lines, max_bytes)
+        else:
+            if args.project or args.thread or args.event:
+                parser.error("--project, --thread and --event require --handoff")
+            packet = build_packet(root, profile_name, profile_explicit, query, top, max_lines, max_bytes)
+    except (KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
     sys.stdout.buffer.write(packet)

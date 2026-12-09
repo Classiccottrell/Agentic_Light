@@ -132,7 +132,7 @@ viewable as an Obsidian vault. `brain/raw/` holds immutable clipped notes;
 typed records under `brain/records/` capture projects, decisions, learnings,
 references, and sessions. `context.py` validates, catalogs, searches, curates,
 and builds profile-scoped packets; FTS5 works offline and Ollama embeddings
-are optional. `daily_ingest.py` still wikifies raw clips into `brain/wiki/`.
+are optional. Import one selected project and thread from a Workspace Template installation with [the handoff commands](System_Config/README.md#selected-workspace-handoff). `daily_ingest.py` still wikifies raw clips into `brain/wiki/`.
 When `System_Config/context-sources.local.json` explicitly opts sources in,
 daily, Monday, and Friday jobs collect hash-only records. Weekly notes link
 separately to extracted AI sessions and gathered context; Friday adds a
