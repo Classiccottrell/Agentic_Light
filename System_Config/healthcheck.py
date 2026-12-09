@@ -62,7 +62,7 @@ MICROSITE = WORKSPACE / "microsite"
 PIPELINE = WORKSPACE / "pipeline"
 OUT_JSON = MICROSITE / "status.json"
 OUT_JS = MICROSITE / "status.js"
-CLAUDE_MD = WORKSPACE / "CLAUDE.md"
+SYSCFG_README = WORKSPACE / "System_Config" / "README.md"
 
 REQUIRED_DIRS = [
     ".obsidian",
@@ -205,21 +205,23 @@ def _call_gen_main(module, args):
     return rc, buf.getvalue()
 
 
-def _claude_md_system_config_tokens(text):
-    """Tokenize the fenced tree's `System_Config/` block (from its own
-    `├── System_Config/` header up to, not including, the next top-level
-    `├── ` entry), keep only .sh/.py/.json-suffixed tokens. Direct
-    transliteration of healthcheck.sh's `awk ... | tr -cs ... | grep -E`
-    pipeline."""
-    collecting = False
+def _readme_system_config_tokens(text):
+    """Tokenize the fenced block inside the README's `## File map` section
+    (up to the next `## ` heading), keep only .sh/.py/.json-suffixed
+    tokens. Prose around the block is ignored. Missing section -> []."""
+    in_section = False
+    in_fence = False
     collected = []
     for line in text.splitlines():
-        if re.match(r'^├── System_Config/', line):
-            collecting = True
+        if re.match(r'^## File map\s*$', line):
+            in_section = True
             continue
-        if collecting and re.match(r'^├── [A-Za-z]', line):
+        if in_section and re.match(r'^## ', line):
             break
-        if collecting:
+        if in_section and line.startswith('```'):
+            in_fence = not in_fence
+            continue
+        if in_section and in_fence:
             collected.append(line)
     tokens = re.findall(r'[A-Za-z0-9._-]+', "\n".join(collected))
     return sorted(set(t for t in tokens if _EXT_RE.search(t)))
@@ -446,13 +448,13 @@ def run(report):
         else:
             report.check("FAIL", "Self-heal: gen_governance.py", f"regeneration failed: {detail}")
 
-    map_tokens = _claude_md_system_config_tokens(CLAUDE_MD.read_text(encoding="utf-8")) if CLAUDE_MD.is_file() else []
+    map_tokens = _readme_system_config_tokens(SYSCFG_README.read_text(encoding="utf-8")) if SYSCFG_README.is_file() else []
     disk_tokens = _disk_system_config_tokens()
     drift = sorted(set(disk_tokens) ^ set(map_tokens))
     if drift:
-        report.check("WARN", "CLAUDE.md Directory Map", f"System_Config/ drift vs disk: {' '.join(drift)}")
+        report.check("WARN", "System_Config/README.md File map", f"System_Config/ drift vs disk: {' '.join(drift)}")
     else:
-        report.check("PASS", "CLAUDE.md Directory Map", "matches System_Config/ contents")
+        report.check("PASS", "System_Config/README.md File map", "matches System_Config/ contents")
     report.end_section()
 
     # ═══════════════════════════════════════════════════════════════════

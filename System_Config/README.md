@@ -25,6 +25,28 @@ or symlinks. Before a draw, set `TASTE_SKILL_HISTORY` to a project-local
 licences and credits. Taste checks supplement existing checks and QA. No script,
 network request, global installation or background job runs automatically.
 
+## File map
+
+Every `.sh`, `.py` and `.json` file directly under `System_Config/` is named
+here. `healthcheck.py` compares this block with the directory and warns on
+drift (`agent-roster.json` is a runtime artifact and stays unlisted).
+
+```
+config.py · brain_lock.py · test_brain_lock.py · test_brain_lock_adoption.py · test_providers.py · mcp.defaults.json · new_agent.py · logs/.gitkeep
+monday_init.py · friday_process.py · daily_ingest.py · run_agent.py · test_run_agent.py
+context_collect.sh · context_collect.py · context_discover.py · context_intake.py · context_weekly.py · context_weekly_curate.py · context_auto_summary.py · context_mempalace.py · context_cadence.py
+install_context_cadence.sh · test_context_cadence.py · test_context_collect.py · test_context_discover.py · test_context_intake.py · test_context_weekly.py · test_context_weekly_curate.py · test_context_auto_summary.py · test_context_mempalace.py · test_context_schedule.sh
+log_session.py · test_session_spool.py · route_skill.py · context.py · context_packet.py · context_handoff.py · test_context_packet.py · test_encoding.py · test_healthcheck_map.py
+context_catalog.py · context_curate.py · context_validate.py · test_support.py (shared test-fixture helper, not a test itself) · context-sources.example.json
+test_context_catalog.sh · test_context_curate.sh · test_context_curate.py · test_context_layer.sh · test_context_packet_profiles.sh · test_context_search.sh (bash harnesses for the Python context modules, kept as-is)
+specialize.py · presets.json
+agent-roster.schema.json · agent-roster.example.json
+gate-config.schema.json · gate-config.example.json
+memory_index.py · memory_search.py · preset_audit.py · white_label_check.py
+gen_site.py · gen_preset_pages.py · gen_governance.py · healthcheck.py · dashboard.py
+notify.py · .notify.env.example
+```
+
 ## Scripts (this batch)
 
 - **`config.py`** — shared, relocatable configuration module (a library, not
@@ -460,7 +482,8 @@ network request, global installation or background job runs automatically.
   `System_Config/agent-roster.json` + `pipeline/gate-config.json`, or
   "unspecialized fork" text if neither exists yet). Everything outside those
   two marker pairs — the human sign-off gate, the audit-trail/logging
-  section, the config-security section — is fixed policy prose maintained in
+  section, the config-security section, the 4-subagent fan-out ceiling in
+  "Delegation and handoff" — is fixed policy prose maintained in
   the script itself, describing mechanism that doesn't vary per fork. Same
   CLI shape as `gen_site.py`: bare (write), `--check` (exit 1 if stale),
   `--dry-run`. Stdlib-only Python 3.
@@ -481,9 +504,9 @@ network request, global installation or background job runs automatically.
   (`wiki/index.md`, current weekly note, Master Note sentinel), read-only
   provider configuration/executable resolution, pipeline log recency, the
   shared brain lock (WARN on a dead holder or spooled/parked session lines), and
-  doc currency (including a WARN if `CLAUDE.md`'s Directory Map's
-  `System_Config/*` listing drifts from actual `.sh`/`.py`/`.json` files on
-  disk).
+  doc currency (including a WARN if this README's `## File map`
+  block drifts from the actual `.sh`/`.py`/`.json` files on disk;
+  `test_healthcheck_map.py` covers the parser).
   Self-heals a stale `microsite/dashboard.html`, stale `microsite/presets/*.html`,
   or stale `GOVERNANCE.md` by calling `gen_site.py` / `gen_preset_pages.py` /
   `gen_governance.py`'s own `main()` functions directly, in-process, for
