@@ -57,6 +57,7 @@ command below.
 - `python3 System_Config/white_label_check.py <fork> --name <name> --preset <preset>` — audit a pruned fork's identity, active role files, selected skills, and (via each generator's own `--check` mode) that generated output isn't stale, without modifying it.
 - `python3 System_Config/dashboard.py` — read-only terminal status readout: preset, provider, roster, gates, last agent session, recent pipeline runs.
 - `python3 System_Config/notify.py "<title>" "<body>"` — Slack/Google Chat webhook + opt-in local macOS banner dispatch.
+- `python3 System_Config/test_healthcheck_map.py` — fixture tests for the healthcheck's README `## File map` parser (heading bounds, token filtering, missing section).
 - `python3 System_Config/test_encoding.py` — AST-based lint enforcing the Cross-Platform Constraints below (explicit `encoding=` on every text-mode `open()`/`fdopen()`/`Path.open()`/`read_text()`/`write_text()`/text-mode subprocess call; `newline=` on every write-mode `open()`/`fdopen()`; a `sys.stdout`/`sys.stderr` UTF-8 reconfigure in every `if __name__ == "__main__":` block) across every `.py` under `System_Config/`, `pipeline/`, `bootstrap.py`, and `skills/skills.py`.
 
 ## Provider Contract
@@ -94,26 +95,7 @@ Agentic_Light/
 ├── bootstrap.py
 ├── .obsidian/{app,appearance,core-plugins,community-plugins,graph}.json
 ├── Projects/_TEMPLATE/{BRIEF.md,README.md,spec.md,tasks.md,Plan.md,active/.gitkeep,archive/.gitkeep}
-├── System_Config/
-│   ├── config.py · brain_lock.py · test_brain_lock.py · test_brain_lock_adoption.py · test_providers.py · mcp.defaults.json · new_agent.py · README.md · logs/.gitkeep
-│   ├── monday_init.py · friday_process.py · daily_ingest.py · run_agent.py · test_run_agent.py
-│   ├── context_collect.sh · context_collect.py · context_discover.py · context_intake.py · context_weekly.py · context_weekly_curate.py · context_auto_summary.py · context_mempalace.py · context_cadence.py
-│   ├── install_context_cadence.sh · test_context_cadence.py · test_context_collect.py · test_context_discover.py · test_context_intake.py · test_context_weekly.py · test_context_weekly_curate.py · test_context_auto_summary.py · test_context_mempalace.py · test_context_schedule.sh
-│   ├── log_session.py · test_session_spool.py · route_skill.py · context.py · context_packet.py · test_context_packet.py ·
-│   │   test_encoding.py
-│   ├── context_catalog.py · context_curate.py · context_validate.py · test_support.py (shared
-│   │   test-fixture helper, not a test itself)
-│   ├── test_context_catalog.sh · test_context_curate.sh · test_context_layer.sh ·
-│   │   test_context_packet_profiles.sh · test_context_search.sh (bash test harnesses for the
-│   │   already-Python context_catalog/context_curate/context_validate modules above, from
-│   │   the context-layer-decouple work — predates and is separate from this port's Tier
-│   │   scope, kept as-is)
-│   ├── specialize.py · presets.json
-│   ├── agent-roster.schema.json · agent-roster.example.json
-│   ├── gate-config.schema.json · gate-config.example.json
-│   ├── memory_index.py · memory_search.py · preset_audit.py · white_label_check.py
-│   ├── gen_site.py · gen_preset_pages.py · gen_governance.py · healthcheck.py · dashboard.py
-│   ├── notify.py · .notify.env.example
+├── System_Config/ (file-by-file map: `System_Config/README.md` → "File map")
 ├── agents/
 │   └── architect.md · coder.md · creative-director.md · curator.md · eng-manager.md · qa.md · README.md
 ├── skills/
@@ -172,7 +154,7 @@ Agentic_Light/
   stub) — Windows users should use `python` or `py -3`.
 
 The Bash-to-Python port is complete (all 4 tiers). The 5 `test_context_*.sh`
-files under `System_Config/` (see the Directory Map) predate this port,
+files under `System_Config/` (see `System_Config/README.md`'s File map) predate this port,
 test already-Python `context_*.py` modules, and are intentionally kept as
 bash test harnesses — not part of this port's scope. `skills/systematic-
 debugging/find-polluter.sh` is a vendored skill payload meant to run
