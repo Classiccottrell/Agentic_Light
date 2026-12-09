@@ -30,6 +30,16 @@ Last reviewed: 2026-10-19
   `risk: {read_only, destructive, idempotent, external_side_effects}`;
   `preset_audit.py` enforces it, `GOVERNANCE.md` renders it, and
   `new_agent.py` scaffolds it.
+- **Harness backport: bounded-context guard** — `pipeline/run.py`'s
+  `assemble_coder_prompt` now labels the injected packet as reference-only and
+  possibly stale and neutralizes forged prompt fence markers inside it.
+  `context_packet.py` already satisfied the "bounded context at session start"
+  item (120 lines / 12000 bytes hard byte cap; a bad profile or missing root
+  degrades to no packet), so it is unchanged. Covered by `fixture_packet_fence`.
+- **Harness backport: parallel dispatch ceiling** — 4 concurrent subagents,
+  stated in `CLAUDE.md` and in the generated `GOVERNANCE.md` (via
+  `gen_governance.py`). Documented guidance only: the launcher has no
+  fan-out or counting point to enforce it.
 
 ## Next
 
@@ -164,6 +174,26 @@ white-label acceptance fixture.
 - Retry queues or any background scheduler beyond the explicit private context cadence.
 - Multi-provider MCP bridges.
 - A hosted memory service or a second durable database.
+
+## Considered and not applied (harness backport)
+
+- **Stable hook IDs + `WORKSPACE_DISABLED_HOOKS` kill-switch — not applicable.**
+  This repo ships no provider hook wiring or hook scripts (no
+  `settings.json`, no PostToolUse/SessionStart handlers), and
+  `AGENT_AGNOSTIC_REVIEW.md` Phase 3 rules out provider-native hooks as
+  required architecture. The nearest candidates were checked and left alone:
+  `brain_lock.py` is a safety lock and never gets a kill-switch;
+  `log_session.py` is the launcher's governance audit trail, which a provider
+  hook "cannot replace", so an env var that silently drops it is the same
+  class of risk; the `context_cadence.py` steps are already opt-in (off
+  without `context-sources.local.json` or the installed jobs) and fail open
+  with a WARN. If a provider-specific hook adapter is added later, give each
+  hook a stable ID and check `WORKSPACE_DISABLED_HOOKS` before its logic, but
+  never on a deny-capable or lock guard.
+- **SessionStart hook / PreCompact hook — not applicable as a hook.** The
+  launcher injects `context_packet.py` output into the coder prompt on every
+  opted-in run, which is the provider-neutral form of session-start context.
+  No Claude-only hook is added.
 
 ## Working rule
 
