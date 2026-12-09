@@ -37,6 +37,7 @@ command below.
 - `bash System_Config/context_collect.sh [YYYY-MM-DD]` — collect explicit private Claude, Codex, Antigravity, or Web Clipper sources into hash-only records and weekly archives.
 - `python3 System_Config/context_auto_summary.py --vault brain --week YYYY-Www` — publish the automatic hash-only weekly source-count overview.
 - `bash System_Config/install_context_cadence.sh` — install daily 07:00, Monday 08:00, and Friday 19:00 macOS jobs; use `--dry-run` to inspect them.
+- `python3 System_Config/context.py [--root ROOT] packet|validate|catalog|curate|handoff ...` — dispatches to the corresponding context command. Handoff imports one explicit Workspace Template project and thread.
 - `python3 System_Config/test_healthcheck_map.py` — fixture tests for the healthcheck's README `## File map` parser (heading bounds, token filtering, missing section).
 
 ## Provider Contract

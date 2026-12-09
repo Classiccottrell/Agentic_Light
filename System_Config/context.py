@@ -1,13 +1,5 @@
 #!/usr/bin/env python3
-"""context.py — thin dispatcher: packet|validate|catalog|curate. Python port
-of context.sh. context_validate.py/context_catalog.py/context_curate.py are
-already Python (left untouched, invoked as separate processes exactly as
-context.sh already did via `exec python3 ...`); context_packet.py is this
-script's own sibling port. All four subcommands are dispatched uniformly via
-subprocess (not imported), matching context.sh's own `exec`-to-a-separate-
-script design — this file has no logic of its own beyond argument shuffling.
-Usage: context.py [--root ROOT] packet|validate|catalog|curate ...
-"""
+"""Dispatch context.py [--root ROOT] packet|validate|catalog|curate|handoff ..."""
 import argparse
 import os
 import subprocess
@@ -36,6 +28,8 @@ def main():
 
     if args.command == "packet":
         argv = [sys.executable, str(SCRIPT_DIR / "context_packet.py"), "--root", str(root), *args.rest]
+    elif args.command == "handoff":
+        argv = [sys.executable, str(SCRIPT_DIR / "context_handoff.py"), "--root", str(root), *args.rest]
     elif args.command == "validate":
         target = args.rest[0] if args.rest else str(root / "brain" / "records")
         rest = args.rest[1:] if args.rest else []
@@ -48,7 +42,7 @@ def main():
         rest = args.rest[1:] if args.rest else []
         argv = [sys.executable, str(SCRIPT_DIR / "context_curate.py"), file_arg, "--root", str(root), *rest]
     else:
-        print("usage: context.py [--root ROOT] packet|validate|catalog|curate", file=sys.stderr)
+        print("usage: context.py [--root ROOT] packet|validate|catalog|curate|handoff", file=sys.stderr)
         return 2
 
     proc = subprocess.run(argv, env=_child_env())
