@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Mine explicitly manifested sources into a private local MemPalace index."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,7 +10,9 @@ import subprocess
 import sys
 import tempfile
 
-from context_intake import CLASSIFICATIONS, FIELDS, digest, regular_file, token
+from context_intake import (CLASSIFICATIONS, FIELDS, MAX_BATCH_BYTES,
+                            MAX_MANIFEST_BYTES, MAX_SOURCE_BYTES, MAX_SOURCE_COUNT,
+                            checked_path, digest, read_snapshot, regular_file, token)
 import brain_lock
 
 
@@ -18,6 +21,7 @@ def fail(message):
 
 
 def directory(path, label):
+    checked_path(path, directory=True)
     try:
         info = path.lstat()
     except OSError:
@@ -27,6 +31,7 @@ def directory(path, label):
 
 
 def context_dir(vault):
+    directory(vault, "vault")
     context = vault / "context"
     if os.path.lexists(context):
         directory(context, "context")
@@ -37,14 +42,15 @@ def context_dir(vault):
 
 
 def sources(manifest):
-    regular_file(manifest)
     try:
-        data = json.loads(manifest.read_text(encoding="utf-8"))
+        data = json.loads(read_snapshot(manifest, MAX_MANIFEST_BYTES).decode("utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
         fail("malformed manifest")
     if not isinstance(data, dict) or set(data) != {"sources"} or not isinstance(data["sources"], list):
         fail("malformed manifest")
-    rows, seen = [], set()
+    if len(data["sources"]) > MAX_SOURCE_COUNT:
+        fail("source count exceeds limit")
+    rows, seen, total = [], set(), 0
     for raw in data["sources"]:
         if not isinstance(raw, dict) or set(raw) != FIELDS or not isinstance(raw["path"], str):
             fail("malformed manifest")
@@ -54,6 +60,9 @@ def sources(manifest):
         if row["age"] not in {"old", "current"}:
             fail("invalid age")
         source = Path(raw["path"])
+        total += regular_file(source).st_size
+        if total > MAX_BATCH_BYTES:
+            fail("source batch exceeds limit")
         source_hash = digest(source)
         key = (row["provider"], source_hash)
         if key in seen:
@@ -81,12 +90,14 @@ def snapshot(vault, source, source_hash, row):
         if digest(target) != source_hash:
             fail("MemPalace snapshot conflicts")
         return target
+    data = read_snapshot(source, MAX_SOURCE_BYTES)
+    if hashlib.sha256(data).hexdigest() != source_hash:
+        return None
     fd, temporary = tempfile.mkstemp(prefix=".mempalace-", dir=staging)
     try:
         os.fchmod(fd, 0o600)
-        with os.fdopen(fd, "wb") as output, source.open("rb") as input:
-            while chunk := input.read(131072):
-                output.write(chunk)
+        with os.fdopen(fd, "wb") as output:
+            output.write(data)
         if digest(Path(temporary)) != source_hash or digest(source) != source_hash:
             return None
         try:
@@ -106,13 +117,17 @@ def publish(vault_path, manifest_path, binary):
     records = sources(Path(manifest_path))
     context = context_dir(vault)
     palace = context / "mempalace"
+    staging = context / "mempalace-staging"
+    # Refuse both destinations before invoking a miner that can create files.
+    for destination in (palace, staging):
+        checked_path(destination, directory=True, missing=True)
     if os.path.lexists(palace):
         directory(palace, "MemPalace index")
     else:
         try:
             initialized = subprocess.run([binary, "--palace", str(palace), "init", str(palace.parent),
                                          "--yes", "--no-llm", "--direct"], stdin=subprocess.DEVNULL,
-                                        text=True, encoding="utf-8", capture_output=True, timeout=300)
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
         except (OSError, subprocess.TimeoutExpired):
             fail("MemPalace initialization failed")
         if initialized.returncode:
@@ -144,7 +159,8 @@ def publish(vault_path, manifest_path, binary):
             try:
                 result = subprocess.run([binary, "--palace", str(palace), "mine", str(group),
                                          "--mode", selected, "--wing", classification, "--direct"],
-                                        stdin=subprocess.DEVNULL, text=True, encoding="utf-8", capture_output=True, timeout=300)
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=subprocess.DEVNULL, timeout=300)
             except (OSError, subprocess.TimeoutExpired):
                 fail("MemPalace mine failed")
             if result.returncode:

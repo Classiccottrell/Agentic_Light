@@ -36,7 +36,7 @@ config.py · brain_lock.py · test_brain_lock.py · test_brain_lock_adoption.py 
 monday_init.py · friday_process.py · daily_ingest.py · run_agent.py · test_run_agent.py
 context_collect.sh · context_collect.py · context_discover.py · context_intake.py · context_weekly.py · context_weekly_curate.py · context_auto_summary.py · context_mempalace.py · context_cadence.py
 install_context_cadence.sh · test_context_cadence.py · test_context_collect.py · test_context_discover.py · test_context_intake.py · test_context_weekly.py · test_context_weekly_curate.py · test_context_auto_summary.py · test_context_mempalace.py · test_context_schedule.sh
-log_session.py · test_session_spool.py · route_skill.py · context.py · context_packet.py · context_handoff.py · test_context_packet.py · test_encoding.py · test_healthcheck_map.py
+log_session.py · test_session_spool.py · test_session_records.py · route_skill.py · context.py · context_packet.py · context_handoff.py · test_context_packet.py · test_encoding.py · test_healthcheck_map.py
 context_catalog.py · context_curate.py · context_validate.py · test_support.py (shared test-fixture helper, not a test itself) · context-sources.example.json
 test_context_catalog.sh · test_context_curate.sh · test_context_curate.py · test_context_layer.sh · test_context_packet_profiles.sh · test_context_search.sh (bash harnesses for the Python context modules, kept as-is)
 specialize.py · presets.json
@@ -189,6 +189,19 @@ notify.py · .notify.env.example
   their primary jobs. `CONTEXT_MEMPALACE_BIN` optionally refreshes a private
   local MemPalace index. `install_context_cadence.sh` installs the three macOS
   launchd jobs, and bootstrap offers the same opt-in installation.
+  Intake, weekly views and MemPalace staging audit lexical ancestors and reject user-controlled
+  symlinks, hardlinks, special files and files owned by another user. Reads use
+  bounded descriptors and verify identity/size/timestamps before returning data;
+  directory redirects are checked before creating any weekly output. Limits:
+  2 MiB manifests/generated intake files, 64 MiB per raw source, 512 sources and
+  128 MiB of initial source sizes per intake or MemPalace batch; weekly record scans stop at
+  4096 directory entries, generated archives at 1 MiB and weekly notes at 128 KiB.
+  Refused inputs require inspection; they are never silently truncated. These
+  checks do not isolate malicious same-user directory races, impose aggregate
+  resource quotas or make the multi-file weekly update transactional. External
+  vault lock coordination and MemPalace descendant cleanup still need review.
+  Miner output is discarded rather than captured; each invocation has a
+  300-second direct-child deadline, without aggregate or process-tree limits.
 - **`brain_lock.py`** — one shared stdlib write lock for `brain/`, at
   `System_Config/logs/brain.lock.d` (PID file). Modes: skip → rc 1 for any
   existing lock; wait → bounded monotonic timeout, rc 2; config errors → rc 3.
@@ -230,7 +243,14 @@ notify.py · .notify.env.example
   task, target repository, run ID, branch, and pipeline log, it also writes
   one typed `brain/records/sessions/` record and links that record from the
   weekly line. `LOG_SESSION_RECORDS_DIR` provides the equivalent isolated
-  fixture destination. If
+  fixture destination. Record publication checks lexical ancestors, requires
+  owned single-link regular existing records/provenance logs and reads existing
+  records through the bounded identity-checked helper. Records are capped at
+  64 KiB and normalized metadata fields at 16 KiB each. A closed private temporary
+  is installed without replacing an existing or concurrently created human draft.
+  These cooperative checks do not provide a cross-vault mutex or protect against
+  hostile same-user directory races. Metadata rendering and legacy weekly-note
+  writes still require integration review. If
   `monday_init.py` fails or the note is still missing, it prints a warning
   to stderr and exits 0 (logging never fails the pipeline). Writes take the
   shared brain lock with a short wait (`BRAIN_LOCK_HOOK_WAIT`, default 5s).

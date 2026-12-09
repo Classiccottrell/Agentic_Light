@@ -7,6 +7,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+
+import context_mempalace as mempalace
+from context_intake import digest
 
 
 SCRIPT = Path(__file__).with_name("context_mempalace.py")
@@ -90,6 +94,56 @@ class ContextMemPalaceFixtures(unittest.TestCase):
         (self.vault / "context").symlink_to(outside)
         self.invoke(self.manifest([self.row("claude", source)]), expected=1)
         self.assertFalse(self.trace.exists())
+
+    def test_vault_parent_alias_fails_before_creating_context(self):
+        source = self.source("claude.jsonl")
+        alias = self.root / "alias"
+        alias.symlink_to(self.root, target_is_directory=True)
+        self.vault = alias / "brain"
+        self.invoke(self.manifest([self.row("claude", source)]), expected=1)
+        self.assertFalse((self.root / "brain/context").exists())
+        self.assertFalse(self.trace.exists())
+
+    def test_staging_alias_fails_before_initializing_miner(self):
+        source = self.source("claude.jsonl")
+        context = self.vault / "context"
+        context.mkdir()
+        outside = self.root / "outside"
+        outside.mkdir()
+        (context / "mempalace-staging").symlink_to(outside, target_is_directory=True)
+        self.invoke(self.manifest([self.row("claude", source)]), expected=1)
+        self.assertFalse(self.trace.exists())
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertFalse((context / "mempalace").exists())
+
+    def test_oversized_or_hardlinked_manifest_fails_before_mining(self):
+        manifest = self.manifest([])
+        manifest.write_bytes(b" " * (mempalace.MAX_MANIFEST_BYTES + 1))
+        self.invoke(manifest, expected=1)
+        manifest.write_text('{"sources": []}', encoding="utf-8")
+        os.link(manifest, self.root / "manifest-alias")
+        self.invoke(manifest, expected=1)
+        self.assertFalse(self.trace.exists())
+
+    def test_source_count_and_batch_limits_precede_mining(self):
+        source = self.source("claude.jsonl")
+        manifest = self.manifest([self.row("claude", source)] * (mempalace.MAX_SOURCE_COUNT + 1))
+        self.invoke(manifest, expected=1)
+        manifest = self.manifest([self.row("claude", source)])
+        with mock.patch.object(mempalace, "MAX_BATCH_BYTES", source.stat().st_size - 1):
+            with self.assertRaisesRegex(ValueError, "batch exceeds"):
+                mempalace.sources(manifest)
+        self.assertFalse(self.trace.exists())
+
+    def test_changed_or_oversized_snapshot_never_publishes(self):
+        source = self.source("claude.jsonl")
+        before = digest(source)
+        source.write_text("changed source", encoding="utf-8")
+        self.assertIsNone(mempalace.snapshot(self.vault, source, before, {"provider": "claude"}))
+        with mock.patch.object(mempalace, "MAX_SOURCE_BYTES", 4):
+            with self.assertRaisesRegex(ValueError, "exceeds limit"):
+                mempalace.snapshot(self.vault, source, before, {"provider": "claude"})
+        self.assertEqual(list((self.vault / "context/mempalace-staging").iterdir()), [])
 
 
 if __name__ == "__main__":

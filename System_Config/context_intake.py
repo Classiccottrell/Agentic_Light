@@ -16,32 +16,94 @@ MARKER = "<!-- generated-context-intake-v1 -->"
 TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 CLASSIFICATIONS = {"work", "personal", "unsorted"}
 FIELDS = {"path", "provider", "age", "classification", "status"}
+MAX_MANIFEST_BYTES = 2 * 1024 * 1024
+MAX_SOURCE_BYTES = 64 * 1024 * 1024
+MAX_SOURCE_COUNT = 512
+MAX_BATCH_BYTES = 128 * 1024 * 1024
 
 
 def fail(message):
     raise ValueError(message)
 
 
+def checked_path(path, directory=False, missing=False):
+    """Audit lexical ancestors, allowing only the OS-owned macOS temp aliases.
+
+    This detects pre-existing redirects. It coordinates trusted local callers;
+    it does not isolate hostile code racing directory changes as the same user.
+    """
+    path = Path(path)
+    if ".." in path.parts:
+        fail("parent traversal refused")
+    path = Path(os.path.abspath(path))
+    aliases = {Path('/tmp'): Path('/private/tmp'), Path('/var'): Path('/private/var')} if sys.platform == 'darwin' else {}
+    current = Path(path.anchor)
+    info = current.lstat()
+    for part in path.parts[1:]:
+        current /= part
+        try:
+            info = current.lstat()
+        except FileNotFoundError:
+            if missing:
+                return None
+            fail("path unavailable")
+        except OSError:
+            fail("path unavailable")
+        if stat.S_ISLNK(info.st_mode):
+            if current not in aliases or info.st_uid != 0 or current.resolve(strict=True) != aliases[current]:
+                fail("aliased path refused")
+        elif current != path or directory:
+            if not stat.S_ISDIR(info.st_mode):
+                fail("parent is not a directory")
+    return info
+
+
 def regular_file(path):
+    info = checked_path(path)
+    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            or (hasattr(os, 'getuid') and info.st_uid != os.getuid())):
+        fail("source is not an owned single-link regular file")
+    return info
+
+
+def _identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def read_snapshot(path, limit, hash_only=False):
+    """Bound actual reads and reject replacement/growth before returning data."""
+    path = Path(path)
+    before = regular_file(path)
+    if before.st_size > limit:
+        fail("source exceeds limit")
+    value, chunks, count = hashlib.sha256(), [], 0
     try:
-        info = path.lstat()
+        fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0))
+        with os.fdopen(fd, 'rb') as source:
+            if _identity(os.fstat(source.fileno())) != _identity(before):
+                fail("source changed during open")
+            while True:
+                chunk = source.read(min(131072, limit + 1 - count))
+                if not chunk:
+                    break
+                count += len(chunk)
+                if count > limit:
+                    fail("source exceeds limit")
+                if hash_only:
+                    value.update(chunk)
+                else:
+                    chunks.append(chunk)
+            after = os.fstat(source.fileno())
+        if _identity(before) != _identity(after) or _identity(before) != _identity(regular_file(path)):
+            fail("source changed during read")
     except OSError:
-        fail("source unavailable")
-    if path.is_symlink() or not stat.S_ISREG(info.st_mode):
-        fail("source is not a regular file")
+        fail("source unreadable")
+    return value.hexdigest() if hash_only else b''.join(chunks)
 
 
 def digest(path):
-    regular_file(path)
-    value = hashlib.sha256()
-    try:
-        with path.open("rb") as source:
-            while chunk := source.read(131072):
-                value.update(chunk)
-    except OSError:
-        fail("source unreadable")
-    regular_file(path)
-    return value.hexdigest()
+    return read_snapshot(path, MAX_SOURCE_BYTES, hash_only=True)
 
 
 def token(value, field):
@@ -72,14 +134,12 @@ def queue_text(rows, date):
 def existing_bytes(path):
     if not os.path.lexists(path):
         return None
-    regular_file(path)
-    try:
-        return path.read_bytes()
-    except OSError:
-        fail("destination unreadable")
+    return read_snapshot(path, MAX_MANIFEST_BYTES)
 
 
 def safe_parent(vault, destination):
+    checked_path(vault, directory=True)
+    checked_path(destination.parent, directory=True, missing=True)
     current = vault
     try:
         info = current.lstat()
@@ -100,7 +160,9 @@ def safe_parent(vault, destination):
 
 
 def write_new(path, data):
+    checked_path(path.parent, directory=True, missing=True)
     path.parent.mkdir(parents=True, exist_ok=True)
+    checked_path(path.parent, directory=True)
     try:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except FileExistsError:
@@ -110,6 +172,7 @@ def write_new(path, data):
 
 
 def replace_generated(path, data):
+    checked_path(path.parent, directory=True)
     previous = existing_bytes(path)
     if previous is None:
         write_new(path, data)
@@ -131,15 +194,17 @@ def replace_generated(path, data):
 
 
 def parse_manifest(path, date):
-    regular_file(path)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(read_snapshot(path, MAX_MANIFEST_BYTES).decode('utf-8'))
     except (OSError, UnicodeError, json.JSONDecodeError):
         fail("malformed manifest")
     if not isinstance(data, dict) or set(data) != {"sources"} or not isinstance(data["sources"], list):
         fail("malformed manifest")
+    if len(data['sources']) > MAX_SOURCE_COUNT:
+        fail("source count exceeds limit")
     rows = []
     seen = set()
+    total = 0
     for raw in data["sources"]:
         if not isinstance(raw, dict) or set(raw) != FIELDS or not isinstance(raw["path"], str):
             fail("malformed manifest")
@@ -147,6 +212,9 @@ def parse_manifest(path, date):
         if row["classification"] not in CLASSIFICATIONS:
             fail("invalid classification")
         source = Path(raw["path"])
+        total += regular_file(source).st_size
+        if total > MAX_BATCH_BYTES:
+            fail("source batch exceeds limit")
         source_hash = digest(source)
         key = (row["provider"], source_hash)
         if key in seen:

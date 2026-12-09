@@ -9,6 +9,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+
+import context_intake
 
 
 SCRIPT = Path(__file__).with_name("context_intake.py")
@@ -158,6 +161,54 @@ class ContextIntakeFixtures(unittest.TestCase):
         self.invoke(expected=1)
         self.assertEqual(tree_bytes(self.vault), before)
 
+    def test_hardlinked_oversized_and_aliased_sources_refuse_before_outputs(self):
+        source = self.source('source.jsonl')
+        link = self.data / 'hardlink.jsonl'
+        os.link(source, link)
+        self.write_manifest([self.row(link)])
+        self.invoke(expected=1)
+        self.assertFalse((self.vault / 'context').exists())
+        link.unlink()
+        alias = self.root / 'aliased-inputs'
+        alias.symlink_to(self.data, target_is_directory=True)
+        self.write_manifest([self.row(alias / source.name)])
+        self.invoke(expected=1)
+        self.assertFalse((self.vault / 'context').exists())
+        with mock.patch.object(context_intake, 'MAX_SOURCE_BYTES', 8):
+            with self.assertRaises(ValueError):
+                context_intake.digest(source)
+        with mock.patch.object(context_intake, 'MAX_MANIFEST_BYTES', 8):
+            with self.assertRaises(ValueError):
+                context_intake.parse_manifest(self.manifest, '2026-10-16')
+
+    def test_read_growth_and_replacement_refuse_without_using_unbounded_path_read(self):
+        path = self.source('small.txt', 'a')
+        original_open = os.open
+        def grow_then_open(target, flags, *args, **kwargs):
+            if Path(target) == path:
+                path.write_bytes(b'x' * 33)
+            return original_open(target, flags, *args, **kwargs)
+        with mock.patch.object(context_intake.os, 'open', side_effect=grow_then_open):
+            with self.assertRaises(ValueError):
+                context_intake.read_snapshot(path, 8)
+        path.write_bytes(b'a')
+        def replace_then_open(target, flags, *args, **kwargs):
+            if Path(target) == path:
+                other = path.with_suffix('.replacement')
+                other.write_bytes(b'b')
+                os.replace(other, path)
+            return original_open(target, flags, *args, **kwargs)
+        with mock.patch.object(context_intake.os, 'open', side_effect=replace_then_open):
+            with self.assertRaises(ValueError):
+                context_intake.read_snapshot(path, 8)
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'requires a FIFO')
+    def test_fifo_source_refuses_without_opening_it(self):
+        fifo = self.data / 'pipe'
+        os.mkfifo(fifo)
+        self.write_manifest([self.row(fifo)])
+        self.invoke(expected=1)
+        self.assertFalse((self.vault / 'context').exists())
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")

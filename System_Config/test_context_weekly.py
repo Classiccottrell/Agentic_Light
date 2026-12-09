@@ -121,6 +121,41 @@ class ContextWeeklyFixtures(unittest.TestCase):
         self.assertNotIn(f"[[source-records/{second.stem}|", text)
         self.assertIn("observed 2026-10-12 to 2026-10-13", text)
 
+    def test_output_parent_aliases_refuse_before_any_archive_write(self):
+        self.record('codex', 'work', '2026-10-12')
+        outside = self.root / 'outside'
+        outside.mkdir()
+        for name in ('weekly-sources', 'weekly-sessions'):
+            with self.subTest(parent=name):
+                alias = self.vault / 'context' / name
+                alias.symlink_to(outside, target_is_directory=True)
+                self.invoke(expected=1)
+                self.assertEqual(list(outside.iterdir()), [])
+                self.assertFalse((outside / '2026-W42.md').exists())
+                self.assertFalse(self.archive().is_file())
+                self.assertFalse(self.sessions().is_file())
+                alias.unlink()
+
+    def test_note_parent_alias_and_hardlink_refuse_without_mutating_archives(self):
+        self.record('codex', 'work', '2026-10-12')
+        outside = self.root / 'outside-notes'
+        outside.mkdir()
+        target = outside / self.note.name
+        target.write_bytes(self.note.read_bytes())
+        self.note.unlink()
+        self.note.parent.rmdir()
+        self.note.parent.symlink_to(outside, target_is_directory=True)
+        original = target.read_bytes()
+        self.invoke('--note', str(self.note), expected=1)
+        self.assertEqual(target.read_bytes(), original)
+        self.assertFalse(self.archive().exists())
+        self.note.parent.unlink()
+        self.note.parent.mkdir()
+        os.link(target, self.note)
+        self.invoke('--note', str(self.note), expected=1)
+        self.assertEqual(target.read_bytes(), original)
+        self.assertFalse(self.archive().exists())
+
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
