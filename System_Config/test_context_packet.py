@@ -82,6 +82,21 @@ def test_handoff(root):
     assert len(list(store.iterdir())) == 1
     assert all(word not in next(store.iterdir()).read_bytes() for word in (b"wiki/decoy", b"/private/secret"))
     assert cli(*command, "--thread", "elsewhere").returncode
+    # A writer killed between link and unlink leaves a same-inode temp: name it, keep the record.
+    event_file = vault / "sessions" / "manual" / session / "events" / (identity + ".json")
+    for target, temp in ((event_file, ".event-killed"), (source, ".brief-killed")):
+        leftover = target.with_name(temp)
+        os.link(target, leftover)
+        refused = cli(*command)
+        assert refused.returncode and b"delete " + temp.encode() in refused.stderr, refused.stderr
+        assert b"keep " + target.name.encode() in refused.stderr and target.exists()
+        leftover.unlink()
+        assert cli(*command).stdout == first.stdout
+    elsewhere = root.parent / "elsewhere.json"
+    os.link(event_file, elsewhere)
+    refused = cli(*command)
+    assert refused.returncode and b"outside its folder" in refused.stderr and b"delete" not in refused.stderr
+    elsewhere.unlink()
     source.write_bytes(b"corrupt")
     assert cli(*command).returncode
     packet = ["packet", "--handoff", key, "--project", project, "--thread", thread]

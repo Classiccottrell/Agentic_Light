@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import tempfile
 
@@ -33,9 +34,33 @@ def checked_id(value):
     return value
 
 
+def extra_links(root, path):
+    """Explain a hard-link refusal by naming the temp to delete, never the record itself.
+
+    Harness writers link a dot-temp into place and then unlink it; a kill in between
+    leaves a same-inode sibling such as .event-* or .brief-*.
+    """
+    try:
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink == 1:
+            return None
+        temps = sorted(p.name for p in path.parent.iterdir()
+                       if p != path and os.path.samestat(p.lstat(), info))
+    except OSError:
+        return None
+    rel = path.relative_to(root)
+    if temps:
+        return (f"{rel} is also linked from a leftover temp of an interrupted write; "
+                f"delete {', '.join(temps)} in {rel.parent} and keep {path.name}")
+    return f"{rel} has {info.st_nlink - 1} other hard link(s) outside its folder; not importing it"
+
+
 def read_file(root, path):
     safe_parent(root, path)
-    regular_file(path)
+    try:
+        regular_file(path)
+    except ValueError as exc:
+        raise ValueError(extra_links(root, path) or str(exc)) from None
     with path.open("rb") as handle:
         data = handle.read(LIMIT + 1)
     if len(data) > LIMIT:
