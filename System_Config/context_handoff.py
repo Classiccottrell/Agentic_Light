@@ -42,7 +42,8 @@ def extra_links(root, path):
     """
     try:
         info = path.lstat()
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink == 1:
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink == 1
+                or (hasattr(os, "getuid") and info.st_uid != os.getuid())):
             return None
         temps = sorted(p.name for p in path.parent.iterdir()
                        if p != path and os.path.samestat(p.lstat(), info))
@@ -60,7 +61,9 @@ def read_file(root, path):
     try:
         regular_file(path)
     except ValueError as exc:
-        raise ValueError(extra_links(root, path) or str(exc)) from None
+        # ponytail: matches regular_file's message; if that text changes this just falls back to it.
+        hint = str(exc) == "source is not an owned single-link regular file" and extra_links(root, path)
+        raise ValueError(hint or str(exc)) from None
     with path.open("rb") as handle:
         data = handle.read(LIMIT + 1)
     if len(data) > LIMIT:
