@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import sys
 import tempfile
 
@@ -33,9 +34,43 @@ def checked_id(value):
     return value
 
 
+def extra_links(root, path):
+    """Explain a hard-link refusal by naming the temp to delete, never the record itself.
+
+    Harness writers link a dot-temp into place and then unlink it; a kill in between
+    leaves a same-inode sibling such as .event-* or .brief-*.
+    """
+    try:
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink == 1
+                or (hasattr(os, "getuid") and info.st_uid != os.getuid())):
+            return None
+        siblings = [p.name for p in path.parent.iterdir()
+                    if p != path and os.path.samestat(p.lstat(), info)]
+    except OSError:
+        return None
+    rel = path.relative_to(root)
+    prefix = {"events": ".event-", "briefs": ".brief-", PRIVATE_DIR.name: ".import-"}.get(path.parent.name)
+    temps = sorted(name for name in siblings
+                   if prefix and re.fullmatch(re.escape(prefix) + r"[a-z0-9_]+", name))
+    other = info.st_nlink - 1 - len(temps)
+    if temps:
+        hint = f"{rel} has a leftover write temp; delete {', '.join(temps)} in {rel.parent} and keep {path.name}"
+        if other:
+            hint += f". {other} other hard link(s) also remain"
+        return hint
+    location = " outside its folder" if not siblings else ""
+    return f"{rel} has {other} other hard link(s){location}; no recognized temp to remove"
+
+
 def read_file(root, path):
     safe_parent(root, path)
-    regular_file(path)
+    try:
+        regular_file(path)
+    except ValueError as exc:
+        # ponytail: matches regular_file's message; if that text changes this just falls back to it.
+        hint = str(exc) == "source is not an owned single-link regular file" and extra_links(root, path)
+        raise ValueError(hint or str(exc)) from None
     with path.open("rb") as handle:
         data = handle.read(LIMIT + 1)
     if len(data) > LIMIT:
