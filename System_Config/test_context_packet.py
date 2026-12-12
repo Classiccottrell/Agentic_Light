@@ -82,9 +82,42 @@ def test_handoff(root):
     assert len(list(store.iterdir())) == 1
     assert all(word not in next(store.iterdir()).read_bytes() for word in (b"wiki/decoy", b"/private/secret"))
     assert cli(*command, "--thread", "elsewhere").returncode
+    # A writer killed between link and unlink leaves a same-inode temp: name it, keep the record.
+    event_file = vault / "sessions" / "manual" / session / "events" / (identity + ".json")
+    for target, temp in ((event_file, ".event-killed"), (source, ".brief-killed")):
+        leftover = target.with_name(temp)
+        os.link(target, leftover)
+        refused = cli(*command)
+        assert refused.returncode and b"delete " + temp.encode() in refused.stderr, refused.stderr
+        assert b"keep " + target.name.encode() in refused.stderr and target.exists()
+        leftover.unlink()
+        assert cli(*command).stdout == first.stdout
+    other_record = event_file.with_name("0" * 64 + ".json")
+    other_record.hardlink_to(event_file)
+    refused = cli(*command)
+    assert refused.returncode and b"other hard link" in refused.stderr, refused.stderr
+    assert b"delete" not in refused.stderr and other_record.name.encode() not in refused.stderr
+    leftover = event_file.with_name(".event-killed")
+    leftover.hardlink_to(event_file)
+    mixed = cli(*command)
+    assert mixed.returncode and b"delete .event-killed" in mixed.stderr and b"other hard link" in mixed.stderr
+    assert other_record.name.encode() not in mixed.stderr and other_record.exists()
+    leftover.unlink()
+    other_record.unlink()
+    elsewhere = root.parent / "elsewhere.json"
+    os.link(event_file, elsewhere)
+    refused = cli(*command)
+    assert refused.returncode and b"outside its folder" in refused.stderr and b"delete" not in refused.stderr
+    elsewhere.unlink()
     source.write_bytes(b"corrupt")
     assert cli(*command).returncode
     packet = ["packet", "--handoff", key, "--project", project, "--thread", thread]
+    saved = store / (key + ".json")
+    leftover = saved.with_name(".import-killed")
+    leftover.hardlink_to(saved)
+    refused = cli(*packet)
+    assert refused.returncode and b"delete .import-killed" in refused.stderr and saved.exists()
+    leftover.unlink()
     resolved = cli(*packet, "--event", identity)
     assert resolved.returncode == 0 and phrase.encode() in resolved.stdout and identity.encode() in resolved.stdout
     assert b"unavailable" in resolved.stdout and cli(*packet, "--event", "0" * 64).returncode
