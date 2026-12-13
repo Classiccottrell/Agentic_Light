@@ -153,6 +153,55 @@ def test_handoff(root):
     assert phrase.encode() not in cli("packet", "--query", "Finish QA").stdout
 
 
+def test_handoff_truncation(base):
+    """A brief cut only in its optional wiki references is not a truncated handoff."""
+    def encoded(obj):
+        return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    def digest(obj):
+        return hashlib.sha256(encoded(obj)).hexdigest()
+
+    marker = "\n[truncated: additional context or evidence omitted to fit the selection limits]\n"
+    for name, wiki_cut, expected in (("wiki-cut", True, False), ("rows-cut", False, True)):
+        root, vault = base / f"{name}-root", base / f"{name}-vault"
+        project, thread, receiver = "sample", "release", "light-" + name
+
+        def event(kind, native_id, **fields):
+            session = digest(["manual", native_id])
+            row = dict(schema_version=1, provider="manual", provider_session_id=native_id, kind=kind,
+                       cwd="/sample", session_id=session, project_id=project, thread_id=thread, **fields)
+            identity = digest(row)
+            row.update(event_id=identity, observed_at="2026-12-13T10:00:00Z")
+            path = vault / "sessions" / "manual" / session / "events" / (identity + ".json")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(encoded(row))
+            return session, identity
+
+        session, identity = event("checkpoint", "sender", next_step="Ship the release")
+        rows = (f"## Capture gaps and open work\n- Open work: Ship the release "
+                f"[manual; 2026-W50; [[sessions/manual/{session}/index|event: {identity}]]]\n")
+        wiki = "\n## Optional wiki references\n" + "".join(f"- [[wiki/page-{i}]]\n" for i in range(5))
+        body = rows + wiki + marker if wiki_cut else rows + marker
+        brief = f"# Session context — {project}\nThread: {thread}; topic: all\n\n{body}"
+        selection = dict(project_id=project, thread_id=thread, max_chars=8000, topic=None,
+                         source_event_ids=[identity])
+        brief_id = digest({"text": brief, "selection": selection})
+        event("context", receiver, context_brief_id=brief_id, context_selection=selection)
+        source = vault / "context" / "briefs" / (brief_id + ".md")
+        source.parent.mkdir(parents=True)
+        source.write_bytes(brief.encode("utf-8"))
+        for path in ("System_Config/context.py", "pipeline/run.py"):
+            (root / path).parent.mkdir(parents=True, exist_ok=True)
+            (root / path).touch()
+        result = subprocess.run([sys.executable, str(SCRIPT.with_name("context.py")), "--root", str(root), "handoff",
+                                 "--vault", str(vault), "--project", project, "--thread", thread,
+                                 "--session-id", receiver], capture_output=True)
+        check(f"{name} handoff imports", result.returncode == 0, result.stderr)
+        saved = list((root / "brain/context/.handoffs").glob("*.json"))
+        flag = json.loads(saved[0].read_bytes())["truncated"] if saved else None
+        check(f"{name} handoff marked truncated={expected}", flag is expected, flag)
+
+
 def main():
     tmp_root = Path(tempfile.mkdtemp(prefix="agentic-light-context-packet-test."))
     fake_root = tmp_root / "fake-root"
@@ -263,6 +312,8 @@ def main():
         print("fixture 4 (long roadmap leaves room for context matches): PASS")
         test_handoff(fake_root)
         print("fixture 5 (selected handoff, offline citations and isolation): PASS")
+        test_handoff_truncation(tmp_root)
+        print("fixture 6 (wiki-only truncation is not a truncated handoff): PASS")
     finally:
         from test_support import rmtree_force
         try:
