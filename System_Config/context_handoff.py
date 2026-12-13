@@ -154,7 +154,9 @@ def selected_handoff(vault, project, thread, provider, receiver, brief_id):
         raise ValueError("expected one to fifty distinct selected events")
 
     sources, rows = {}, []
-    for line in brief.partition("\n## Optional wiki references\n")[0].splitlines():
+    # Only the selected rows are imported; truncated optional wiki references do not matter here.
+    selected = brief.partition("\n## Optional wiki references\n")[0]
+    for line in selected.splitlines():
         if not line.startswith("- "):
             continue
         match = ROW.fullmatch(line)
@@ -180,7 +182,7 @@ def selected_handoff(vault, project, thread, provider, receiver, brief_id):
     if set(sources) != set(ids):
         raise ValueError("saved selection has missing citations")
     return {"version": 1, "project": project, "thread": thread, "brief": brief_id,
-            "sources": sources, "rows": rows, "truncated": "\n[truncated:" in brief}
+            "sources": sources, "rows": rows, "truncated": "\n[truncated:" in selected}
 
 
 def publish(root, handoff):
