@@ -154,7 +154,9 @@ def selected_handoff(vault, project, thread, provider, receiver, brief_id):
         raise ValueError("expected one to fifty distinct selected events")
 
     sources, rows = {}, []
-    # Only the selected rows are imported; truncated optional wiki references do not matter here.
+    # Only the selected rows are imported. The truncation flag still reads the whole brief: older
+    # briefs put the selected-context notice after the wiki section. Newer briefs mark a wiki-only cut
+    # with a separate notice that this check ignores.
     selected = brief.partition("\n## Optional wiki references\n")[0]
     for line in selected.splitlines():
         if not line.startswith("- "):
@@ -182,7 +184,7 @@ def selected_handoff(vault, project, thread, provider, receiver, brief_id):
     if set(sources) != set(ids):
         raise ValueError("saved selection has missing citations")
     return {"version": 1, "project": project, "thread": thread, "brief": brief_id,
-            "sources": sources, "rows": rows, "truncated": "\n[truncated:" in selected}
+            "sources": sources, "rows": rows, "truncated": "\n[truncated:" in brief}
 
 
 def publish(root, handoff):

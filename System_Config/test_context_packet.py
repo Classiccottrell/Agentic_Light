@@ -154,7 +154,7 @@ def test_handoff(root):
 
 
 def test_handoff_truncation(base):
-    """A brief cut only in its optional wiki references is not a truncated handoff."""
+    """Truncation flags for current and older brief formats."""
     def encoded(obj):
         return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
@@ -162,7 +162,11 @@ def test_handoff_truncation(base):
         return hashlib.sha256(encoded(obj)).hexdigest()
 
     marker = "\n[truncated: additional context or evidence omitted to fit the selection limits]\n"
-    for name, wiki_cut, expected in (("wiki-cut", True, False), ("rows-cut", False, True)):
+    wiki_marker = "\n[optional wiki references truncated: additional links omitted]\n"
+    # name, notice placement, expected flag. Current briefs put a selected-context cut before the wiki
+    # section and give a wiki-only cut its own notice. Older briefs put either cut after the wiki section.
+    cases = (("wiki-cut", "wiki-only", False), ("rows-cut", "before-wiki", True), ("older-cut", "after-wiki", True))
+    for name, placement, expected in cases:
         root, vault = base / f"{name}-root", base / f"{name}-vault"
         project, thread, receiver = "sample", "release", "light-" + name
 
@@ -181,7 +185,8 @@ def test_handoff_truncation(base):
         rows = (f"## Capture gaps and open work\n- Open work: Ship the release "
                 f"[manual; 2026-W50; [[sessions/manual/{session}/index|event: {identity}]]]\n")
         wiki = "\n## Optional wiki references\n" + "".join(f"- [[wiki/page-{i}]]\n" for i in range(5))
-        body = rows + wiki + marker if wiki_cut else rows + marker
+        body = {"wiki-only": rows + wiki + wiki_marker, "before-wiki": rows + marker + wiki,
+                "after-wiki": rows + wiki + marker}[placement]
         brief = f"# Session context — {project}\nThread: {thread}; topic: all\n\n{body}"
         selection = dict(project_id=project, thread_id=thread, max_chars=8000, topic=None,
                          source_event_ids=[identity])
@@ -313,7 +318,7 @@ def main():
         test_handoff(fake_root)
         print("fixture 5 (selected handoff, offline citations and isolation): PASS")
         test_handoff_truncation(tmp_root)
-        print("fixture 6 (wiki-only truncation is not a truncated handoff): PASS")
+        print("fixture 6 (truncation flags for current and older briefs): PASS")
     finally:
         from test_support import rmtree_force
         try:
