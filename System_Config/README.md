@@ -365,7 +365,8 @@ notify.py · .notify.env.example
   `white_label_check.py --self-test`. Shows the last 30 lines of each failing
   suite and exits nonzero on any failure. `-k TEXT` runs only suites whose
   path contains `TEXT`. `.github/workflows/tests.yml` runs it on every push
-  and pull request.
+  and pull request (Python 3.9 on ubuntu-24.04, 3.13 on ubuntu-latest and
+  macos-latest).
 - **`preset_audit.py`** — stdlib-only validation of preset roles, gates, skills,
   and focused role-note overlays. For `design-harness`/`wcag-harness`
   specifically, also validates the optional `role_capabilities`/
