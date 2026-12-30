@@ -1,6 +1,6 @@
 # `vpat-lint` gate rules
 
-`pipeline/lib/vpat_lint_gate.sh` checks `accessibility/vpat-draft.json`
+`pipeline/lib/vpat_lint_gate.py` checks `accessibility/vpat-draft.json`
 (override path: `VPAT_DRAFT_PATH`) against 6 deterministic, regex/structural
 rules. No draft file → `WARN` + skip (exit 0). Draft present and violating
 any rule → hard stop (non-zero exit), before the human gate.

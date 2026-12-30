@@ -64,9 +64,10 @@ scans). With `--preset`, it also writes `System_Config/.active-preset` (the
 preset name), which `gen_governance.py` reads to render that preset's
 `role_notes` — harness-specific notes on what each active role covers.
 Re-running overwrites cleanly — it's idempotent, not additive. None of these
-are gitignored: in a fork you commit them (see `microsite/whitelabel.html`). A
-fresh, unspecialized clone has none of these files and runs with the full
-default roster and the legacy eslint+playwright gate pair. See
+are gitignored: in a fork you commit them (see `microsite/whitelabel.html`).
+This repo ships only `System_Config/agent-roster.json`, with all six roles
+active; an unspecialized clone has no gate config or skill selection, so it
+runs the legacy eslint+playwright gate pair with every skill routable. See
 `System_Config/README.md` for the full mechanics (env-var overrides and
 validation rules).
 
@@ -166,4 +167,5 @@ coder. The payload is loaded on demand, outside generic skill routing. See
 - `pipeline/README.md` — gate config schema, session logging, concurrency
 - `microsite/README.md` — page structure, regeneration commands
 - `brain/README.md` — vault layout, ingestion, semantic search
-- `CLAUDE.md` — full command list and directory map (provider-neutral orchestrator context)
+- `CLAUDE.md` — orchestrator context: coordination, commands, provider contract, cross-platform rules
+- `docs/AGENT_AGNOSTIC_REVIEW.md` — the finished provider-neutral design review behind the launcher

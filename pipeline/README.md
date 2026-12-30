@@ -53,8 +53,12 @@ python3 pipeline/run.py --help   # print usage and exit
    matches, default 3 — the router returns matches ranked by relevance, so
    the cap keeps the most relevant N and stops the prompt from ballooning). Override with `AGENTIC_LIGHT_SKILL_MATCH_LIMIT=<N>` (a
    non-negative integer; `0` injects no skill context); a malformed or unset
-   value falls back to 3 with a stderr note. No match, or the router being
-   unavailable, is a silent no-op.
+   value falls back to 3 with a stderr note. The injected text is also
+   capped at `AGENTIC_LIGHT_SKILL_MAX_BYTES` (default 40000 UTF-8 bytes):
+   each SKILL.md goes in whole while it fits, and a skill that would pass
+   the budget goes in as a short reference (name, description and the
+   absolute SKILL.md path) instead. `0` gives references only. No match, or
+   the router being unavailable, is a silent no-op.
 0. **Context packet (opt-in)** — `System_Config/context_packet.py` (run from
    `$ROOT`, never from inside `$TARGET_REPO`) is prepended to the coder
    prompt, labeled `Resume context packet:`, only when

@@ -208,6 +208,44 @@ def _neutralize_fences(text):
         text = "".join(chars)
 
 
+SKILL_MAX_BYTES_DEFAULT = 40000
+
+
+def build_skill_context(skill_dirs, match_limit, max_bytes):
+    """Skill text for the coder prompt, most relevant skill first.
+
+    Takes at most `match_limit` routed skills. Each SKILL.md goes in whole
+    while the running total stays within `max_bytes` (UTF-8 bytes); a skill
+    that would overflow goes in as a short reference instead: its name,
+    description and absolute path, so the coder can still open it. Without
+    this cap three large skills (the Figma ones run 23-34 KB each) put about
+    80 KB ahead of the task on every run.
+    """
+    parts, used = [], 0
+    for i, skill_dir in enumerate(skill_dirs, start=1):
+        skill_md = skill_dir / "SKILL.md"
+        if not skill_md.is_file():
+            continue
+        if i > match_limit:
+            print(f"  routed skill: {skill_dir} (skipped — over {match_limit}-match cap)")
+            continue
+        text = skill_md.read_text(encoding="utf-8") + "\n"
+        size = len(text.encode("utf-8"))
+        if used + size <= max_bytes:
+            print(f"  routed skill: {skill_dir}")
+            parts.append(text)
+            used += size
+            continue
+        name = route_skill.frontmatter_field(skill_md, "name") or skill_dir.name
+        desc = route_skill.frontmatter_field(skill_md, "description").strip('"\'')
+        ref = (f"Skill reference (not inlined, over the {max_bytes}-byte skill budget): {name}\n"
+               f"Description: {desc}\nFull guidance: {skill_md.resolve()}\n\n")
+        print(f"  routed skill: {skill_dir} (reference only — {size} bytes would pass the {max_bytes}-byte budget)")
+        parts.append(ref)
+        used += len(ref.encode("utf-8"))
+    return "".join(parts)
+
+
 def assemble_coder_prompt(role, skills, packet, task):
     parts = [f"[ROLE CONTRACT: coder]\n{role}\n[END ROLE CONTRACT]"]
     if skills:
@@ -435,24 +473,19 @@ def _run_body(task_desc, target_repo, run_id, run_log_path, branch_name):
         print(f"FAILED: could not create feature branch {branch_name} in {target_repo}")
         return 1
 
-    # Skill routing — best-effort, capped at SKILL_MATCH_LIMIT matches.
+    # Skill routing — best-effort, capped at SKILL_MATCH_LIMIT matches and
+    # SKILL_MAX_BYTES of injected text (see build_skill_context).
     skill_match_limit, warn = _env_nonneg_int("AGENTIC_LIGHT_SKILL_MATCH_LIMIT", 3)
     if warn:
         print(warn, file=sys.stderr)
-    skill_context = ""
+    skill_max_bytes, warn = _env_nonneg_int("AGENTIC_LIGHT_SKILL_MAX_BYTES", SKILL_MAX_BYTES_DEFAULT)
+    if warn:
+        print(warn, file=sys.stderr)
     try:
         matched_skills = route_skill.route(task_desc)
     except Exception:
         matched_skills = []
-    for i, skill_dir in enumerate(matched_skills, start=1):
-        skill_md = skill_dir / "SKILL.md"
-        if not skill_md.is_file():
-            continue
-        if i > skill_match_limit:
-            print(f"  routed skill: {skill_dir} (skipped — over {skill_match_limit}-match cap)")
-            continue
-        print(f"  routed skill: {skill_dir}")
-        skill_context += skill_md.read_text(encoding="utf-8") + "\n"
+    skill_context = build_skill_context(matched_skills, skill_match_limit, skill_max_bytes)
 
     # Context packet — opt-in only (see context_packet.py's module docstring).
     context_packet_text = ""
