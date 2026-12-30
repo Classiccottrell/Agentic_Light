@@ -2,6 +2,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ "$(uname -s)" != "Darwin" ]]; then
+  echo "context schedule test: SKIP (launchd jobs are macOS-only)"
+  exit 0
+fi
 out="$(bash "$ROOT/System_Config/install_context_cadence.sh" --dry-run)"
 grep -Fq "daily-ingest:" <<<"$out"
 grep -Fq "at 7:0" <<<"$out"

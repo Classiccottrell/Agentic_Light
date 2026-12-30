@@ -36,7 +36,7 @@ config.py · brain_lock.py · test_brain_lock.py · test_brain_lock_adoption.py 
 monday_init.py · friday_process.py · daily_ingest.py · run_agent.py · test_run_agent.py
 context_collect.sh · context_collect.py · context_discover.py · context_intake.py · context_weekly.py · context_weekly_curate.py · context_auto_summary.py · context_mempalace.py · context_cadence.py
 install_context_cadence.sh · test_context_cadence.py · test_context_collect.py · test_context_discover.py · test_context_intake.py · test_context_weekly.py · test_context_weekly_curate.py · test_context_auto_summary.py · test_context_mempalace.py · test_context_schedule.sh
-log_session.py · test_session_spool.py · test_session_records.py · route_skill.py · context.py · context_packet.py · context_handoff.py · test_context_packet.py · test_encoding.py · test_healthcheck_map.py
+log_session.py · test_session_spool.py · test_session_records.py · route_skill.py · context.py · context_packet.py · context_handoff.py · test_context_packet.py · test_encoding.py · test_healthcheck_map.py · test_all.py (runs every suite)
 context_catalog.py · context_curate.py · context_validate.py · test_support.py (shared test-fixture helper, not a test itself) · context-sources.example.json
 test_context_catalog.sh · test_context_curate.sh · test_context_curate.py · test_context_layer.sh · test_context_packet_profiles.sh · test_context_search.sh (bash harnesses for the Python context modules, kept as-is)
 specialize.py · presets.json
@@ -358,6 +358,14 @@ notify.py · .notify.env.example
   redirects `sys.stdout` to a `StringIO`). Vendored skill payloads under
   `skills/<dir>/` are out of scope by design — none currently ship any `.py`
   at all (only `skills.py` itself and one vendored `.sh`).
+- **`test_all.py`** — runs every suite in one command and prints a
+  PASS/FAIL/SKIP line per suite: each `System_Config/test_*.py` (not the
+  `test_support.py` helper), each `System_Config/test_*.sh` (SKIP when `bash`
+  is not on PATH), `pipeline/test_pipeline.py`, and
+  `white_label_check.py --self-test`. Shows the last 30 lines of each failing
+  suite and exits nonzero on any failure. `-k TEXT` runs only suites whose
+  path contains `TEXT`. `.github/workflows/tests.yml` runs it on every push
+  and pull request.
 - **`preset_audit.py`** — stdlib-only validation of preset roles, gates, skills,
   and focused role-note overlays. For `design-harness`/`wcag-harness`
   specifically, also validates the optional `role_capabilities`/
@@ -533,9 +541,13 @@ notify.py · .notify.env.example
   real (a deliberate improvement over the bash original's subprocess calls
   now that this script IS Python too — see its own module docstring).
   Writes `microsite/status.json` + `microsite/status.js` (the payload
-  `microsite/health.html` renders). Deliberately never raises on a failing
-  probe — a failing probe is a result to report, not a reason to abort
-  (mirrors bash's `set -uo pipefail` without `-e`) — and always returns 0.
+  `microsite/health.html` renders); `--no-write` prints the report without
+  rewriting those two tracked files. Doc currency compares each file's last
+  commit time (file modified time only for untracked or locally edited
+  files), so a fresh clone doesn't read as stale. Deliberately never raises
+  on a failing probe — a failing probe is a result to report, not a reason
+  to abort (mirrors bash's `set -uo pipefail` without `-e`) — and returns 0
+  (2 only for an unknown argument).
   No launchd/cron trigger and no GitHub Pages publish step — run it by hand.
   On a non-`PASS` result, calls `notify.py` with the overall status and
   pass/warn/fail counts (best-effort — never affects healthcheck's own exit).
@@ -543,7 +555,9 @@ notify.py · .notify.env.example
   `System_Config/*.py`, `System_Config/*.json` (excluding `*.example` /
   `*.defaults.json` templates), `.mcp.json`, and any `.env`-shaped file for
   likely-exposed secrets (provider key prefixes, bare `Bearer <token>`,
-  non-placeholder `*_KEY`/`*_TOKEN`/`*_SECRET` values) — always `WARN`, never
+  non-placeholder `*_KEY`/`*_TOKEN`/`*_SECRET` values; `.py` files get only
+  the credential-shaped prefix patterns, since the name pattern flags
+  ordinary variables and regex constants in source) — always `WARN`, never
   `FAIL`, and skips any file already covered by `.gitignore` (expected local
   config, not a leak risk). Separately `WARN`s if `.mcp.json`,
   `.agentic-light.conf`, or `System_Config/.notify.env` — each documented

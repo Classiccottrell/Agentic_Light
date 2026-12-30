@@ -30,7 +30,7 @@ command below.
 
 - `python3 bootstrap.py` — interactive, idempotent scaffold and provider configuration.
 - `python3 bootstrap.py --check` — read-only doctor (tools, provider, and context cadence).
-- Every other `System_Config/` script (`test_*.py`, `healthcheck.py`, `monday_init.py`, `specialize.py`, `route_skill.py`, `memory_*.py`, `context*.py`, and the rest): usage and flags are in `System_Config/README.md` under "Scripts", the file list under "File map". Run `python3 System_Config/healthcheck.py` and `python3 System_Config/test_encoding.py` before a PR.
+- Every other `System_Config/` script (`test_*.py`, `healthcheck.py`, `monday_init.py`, `specialize.py`, `route_skill.py`, `memory_*.py`, `context*.py`, and the rest): usage and flags are in `System_Config/README.md` under "Scripts", the file list under "File map". Run `python3 System_Config/test_all.py` (every test suite) and `python3 System_Config/healthcheck.py` before a PR; GitHub Actions runs `test_all.py` on each push and PR.
 - `python3 pipeline/run.py` — Task Input → coder → ESLint gate → Playwright gate → Human Gate → `gh pr create`.
 - `python3 pipeline/test_pipeline.py` — integration test for the whole pipeline gate/lock/secret-scan contract.
 - `python3 skills/skills.py list` — list available skills; `python3 skills/skills.py run <name> [args...]` runs `skills/<name>/run_<name>.py` (or `.sh`, or the sole `run_*` entrypoint found).

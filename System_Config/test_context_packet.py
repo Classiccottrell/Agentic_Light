@@ -93,12 +93,12 @@ def test_handoff(root):
         leftover.unlink()
         assert cli(*command).stdout == first.stdout
     other_record = event_file.with_name("0" * 64 + ".json")
-    other_record.hardlink_to(event_file)
+    os.link(event_file, other_record)  # Path.hardlink_to is 3.10+
     refused = cli(*command)
     assert refused.returncode and b"other hard link" in refused.stderr, refused.stderr
     assert b"delete" not in refused.stderr and other_record.name.encode() not in refused.stderr
     leftover = event_file.with_name(".event-killed")
-    leftover.hardlink_to(event_file)
+    os.link(event_file, leftover)  # Path.hardlink_to is 3.10+
     mixed = cli(*command)
     assert mixed.returncode and b"delete .event-killed" in mixed.stderr and b"other hard link" in mixed.stderr
     assert other_record.name.encode() not in mixed.stderr and other_record.exists()
@@ -114,7 +114,7 @@ def test_handoff(root):
     packet = ["packet", "--handoff", key, "--project", project, "--thread", thread]
     saved = store / (key + ".json")
     leftover = saved.with_name(".import-killed")
-    leftover.hardlink_to(saved)
+    os.link(saved, leftover)  # Path.hardlink_to is 3.10+
     refused = cli(*packet)
     assert refused.returncode and b"delete .import-killed" in refused.stderr and saved.exists()
     leftover.unlink()

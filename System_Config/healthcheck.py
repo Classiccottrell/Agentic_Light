@@ -9,10 +9,13 @@ gen_governance.py for real so the microsite never drifts from the roster.
 
 Deliberately does not raise on a failing probe — a failing probe is a
 result to REPORT, not a reason to abort (mirrors healthcheck.sh's
-`set -uo pipefail` without `-e`). Always returns 0. No GitHub Pages
-publish step — local files only.
+`set -uo pipefail` without `-e`). Returns 0 after any report (2 only for
+an unknown argument). No GitHub Pages publish step — local files only.
 
   Manual run:  python3 System_Config/healthcheck.py
+  Report only: python3 System_Config/healthcheck.py --no-write
+               (skips rewriting the tracked microsite/status.json and
+               status.js; Layer F self-heal still regenerates stale pages)
   View:        open microsite/health.html
 
 Self-heal import deviation (intentional, per the porting blueprint's §7):
@@ -161,17 +164,39 @@ def frontmatter_ok(path):
     return has_name and has_desc
 
 
+def _changed_at(path, git_bin):
+    """When `path` last changed: its last commit time if git tracks it and it
+    has no local edits, else its file modified time. A fresh clone gives
+    every file the clone's mtime, so mtime alone made doc_check report
+    READMEs as stale on every new checkout."""
+    if git_bin is not None:
+        try:
+            dirty = subprocess.run(
+                [git_bin, "-C", str(WORKSPACE), "status", "--porcelain", "--", str(path)],
+                capture_output=True, encoding="utf-8").stdout.strip()
+            if not dirty:
+                stamp = subprocess.run(
+                    [git_bin, "-C", str(WORKSPACE), "log", "-1", "--format=%ct", "--", str(path)],
+                    capture_output=True, encoding="utf-8").stdout.strip()
+                if stamp.isdigit():
+                    return float(stamp)
+        except OSError:
+            pass
+    return path.stat().st_mtime
+
+
 def doc_check(report, name, readme, documented):
     """WARN if any path in `documented` changed AFTER `readme` was last
-    touched; PASS otherwise. WARN (not FAIL) if `readme` is missing/empty."""
+    changed; PASS otherwise. WARN (not FAIL) if `readme` is missing/empty."""
     if not readme.is_file() or readme.stat().st_size == 0:
         report.check("WARN", f"Doc: {name}", "README missing or empty")
         return
-    rmt = readme.stat().st_mtime
+    git_bin = shutil.which("git")
+    rmt = _changed_at(readme, git_bin)
     srct = 0.0
     for p in documented:
         if p.exists():
-            t = p.stat().st_mtime
+            t = _changed_at(p, git_bin)
             if t > srct:
                 srct = t
     if srct > rmt:
@@ -351,7 +376,7 @@ def run(report):
     if plogs.is_dir():
         lcount = len([p for p in plogs.glob("*.log") if p.is_file()])
         if lcount == 0:
-            report.check("WARN", "Pipeline run logs", "no .log files yet in pipeline/logs/ — expected on a fresh scaffold, run pipeline/run.py")
+            report.check("PASS", "Pipeline run logs", "none yet — expected until the first pipeline/run.py")
         else:
             report.check("PASS", "Pipeline run logs", f"{lcount} log file(s) present")
     else:
@@ -501,7 +526,11 @@ def run(report):
         rel = f.relative_to(WORKSPACE)
         if _git_check_ignore(git_bin, f):
             continue
-        hits = config.looks_like_secret(f, shaped_only=False)
+        # The broad KEY/TOKEN/SECRET-name pattern is meant for config
+        # files. On this repo's own Python source it flags variable names
+        # and regex constants (`key = ...`, `TOKEN = re.compile(...)`), so
+        # .py files get the credential-shaped patterns only.
+        hits = config.looks_like_secret(f, shaped_only=f.suffix == ".py")
         if hits:
             secret_hits += 1
             report.check("WARN", f"Possible secret: {rel}", hits[0][:120])
@@ -519,6 +548,12 @@ def run(report):
 
 
 def main(argv=None):
+    args = sys.argv[1:] if argv is None else list(argv)
+    unknown = [a for a in args if a != "--no-write"]
+    if unknown:
+        print(f"healthcheck: unknown argument(s): {' '.join(unknown)} (only --no-write is accepted)")
+        return 2
+    write_status = "--no-write" not in args
     report = Report()
     now_human = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
 
@@ -534,14 +569,18 @@ def main(argv=None):
         "checks": report.items,
     }
     payload_json = json.dumps(payload)
-    _atomic_write_text(OUT_JSON, payload_json + "\n")
-    _atomic_write_text(OUT_JS, "window.__STATUS__ = " + payload_json + ";\n")
+    if write_status:
+        _atomic_write_text(OUT_JSON, payload_json + "\n")
+        _atomic_write_text(OUT_JS, "window.__STATUS__ = " + payload_json + ";\n")
 
     print("================================================")
     print(f"Status: {report.overall} — {report.pass_n} pass / {report.warn_n} warn / {report.fail_n} fail (of {report.total})")
-    print(f"Wrote {OUT_JSON}")
-    print(f"Wrote {OUT_JS}")
-    print(f"View: open {MICROSITE}/health.html")
+    if write_status:
+        print(f"Wrote {OUT_JSON}")
+        print(f"Wrote {OUT_JS}")
+        print(f"View: open {MICROSITE}/health.html")
+    else:
+        print("Not written: microsite/status.json and status.js (--no-write)")
 
     # Notify only on a non-clean result — a banner on every all-clear manual
     # run would just be noise. notify.py no-ops quietly if no channel is
