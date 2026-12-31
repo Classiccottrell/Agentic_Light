@@ -278,7 +278,7 @@ notify.py · .notify.env.example
   LLM call, stdlib only). `route_skill.py "<task description>"` (or pipe the
   task on stdin) scans `skills/*/SKILL.md` frontmatter (`name`/`description`
   only — ignores Claude-specific fields like `disable-model-invocation`, per
-  `AGENT_AGNOSTIC_REVIEW.md`) and prints matching skill directory paths, one
+  `docs/AGENT_AGNOSTIC_REVIEW.md`) and prints matching skill directory paths, one
   per line, most relevant first. Task and skill text are lowercased, split
   on non-alphanumerics, lightly stemmed (plurals, `-ing`), and filtered
   through one short `STOPWORDS` list (function words plus generic task

@@ -587,6 +587,37 @@ def fixture_packet_fence():
     print("fixture packet fence (reference-only guard, forged markers neutralized): PASS")
 
 
+def fixture_skill_budget():
+    """Injected skills stay within AGENTIC_LIGHT_SKILL_MAX_BYTES: whole
+    SKILL.md files while they fit, a name/description/path reference after."""
+    spec = importlib.util.spec_from_file_location("skill_budget_fixture", RUN)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    skills = TMP_ROOT / "skill-budget"
+    dirs = []
+    for name, size in (("small-a", 3000), ("large-b", 9000), ("small-c", 2000), ("extra-d", 100)):
+        d = skills / name
+        d.mkdir(parents=True)
+        body = f"---\nname: {name}\ndescription: \"{name} guidance\"\n---\n" + "x" * size + "\n"
+        (d / "SKILL.md").write_text(body, encoding="utf-8")
+        dirs.append(d)
+    with contextlib.redirect_stdout(io.StringIO()):
+        out = module.build_skill_context(dirs, 3, 8000)
+        refs_only = module.build_skill_context(dirs, 3, 0)
+        none = module.build_skill_context(dirs, 0, 8000)
+    check("skill budget: first skill inlined whole", "x" * 3000 in out, out[:200])
+    check("skill budget: overflowing skill becomes a reference",
+          "Skill reference" in out and "large-b guidance" in out and "x" * 9000 not in out, out[:400])
+    check("skill budget: reference names the SKILL.md path", str((dirs[1] / "SKILL.md").resolve()) in out, out[:400])
+    check("skill budget: a later skill that fits is still inlined", "x" * 2000 in out, out[:400])
+    check("skill budget: match cap still applies", "extra-d" not in out, out[:400])
+    check("skill budget: total stays within budget", len(out.encode("utf-8")) <= 8000, len(out.encode("utf-8")))
+    check("skill budget: order follows routing", out.index("small-a") < out.index("large-b") < out.index("small-c"), out[:400])
+    check("skill budget: zero bytes gives references only", "x" * 2000 not in refs_only and refs_only.count("Skill reference") == 3, refs_only)
+    check("skill budget: zero matches gives nothing", none == "", none)
+    print("fixture skill budget (byte cap, reference fallback): PASS")
+
+
 def fixture_coordination_preflight():
     spec = importlib.util.spec_from_file_location("coordination_pipeline_fixture", RUN)
     module = importlib.util.module_from_spec(spec)
@@ -748,6 +779,7 @@ def main():
         fixture_9()
         fixture_coordination_preflight()
         fixture_packet_fence()
+        fixture_skill_budget()
         fixture_10()
         fixture_11()
     finally:

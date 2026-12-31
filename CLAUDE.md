@@ -2,7 +2,8 @@
 
 Lighter sibling of the parent workspace: Obsidian second brain + dev pipeline
 + self-bootstrapping. Private context collection can opt into a macOS daily,
-Monday, and Friday cadence.
+Monday, and Friday cadence. `README.md` is the overview; `System_Config/README.md`
+documents every script and keeps the file map.
 
 ## Agent Coordination
 
@@ -17,129 +18,58 @@ At most **4 subagents run concurrently**. Each one carries its own context and
 cost, so a wide fan-out multiplies spend while the lead loses the ability to
 review results. Run larger jobs in waves of at most 4; do not use forks or
 resumes to get around the limit. Raising it needs the workspace owner's
-approval. **Documented guidance, not enforced here:** `run_agent.py` makes one
-provider call per run and `pipeline/run.py` holds a per-target lock, so the
-launcher never fans out and has no counting point to enforce a cap. Set any
-provider-side concurrency option to 4 or fewer.
+approval. Documented guidance, not enforced: the launcher makes one provider
+call per run and has no counting point. Set any provider-side concurrency
+option to 4 or fewer.
 
 ## Build / Run
 
-Windows note: `python3` may not exist (or may be a Microsoft Store stub)
-on Windows — use `python` or `py -3` in place of `python3` in every
-command below.
+On Windows use `python` or `py -3` wherever a command says `python3`.
 
-- `python3 bootstrap.py` — interactive, idempotent scaffold and provider configuration.
-- `python3 bootstrap.py --check` — read-only doctor (tools, provider, and context cadence).
-- Every other `System_Config/` script (`test_*.py`, `healthcheck.py`, `monday_init.py`, `specialize.py`, `route_skill.py`, `memory_*.py`, `context*.py`, and the rest): usage and flags are in `System_Config/README.md` under "Scripts", the file list under "File map". Run `python3 System_Config/test_all.py` (every test suite) and `python3 System_Config/healthcheck.py` before a PR; GitHub Actions runs `test_all.py` on each push and PR.
-- `python3 pipeline/run.py` — Task Input → coder → ESLint gate → Playwright gate → Human Gate → `gh pr create`.
-- `python3 pipeline/test_pipeline.py` — integration test for the whole pipeline gate/lock/secret-scan contract.
-- `python3 skills/skills.py list` — list available skills; `python3 skills/skills.py run <name> [args...]` runs `skills/<name>/run_<name>.py` (or `.sh`, or the sole `run_*` entrypoint found).
-- `bash System_Config/context_collect.sh [YYYY-MM-DD]` — collect explicit private Claude, Codex, Antigravity, or Web Clipper sources into hash-only records and weekly archives.
-- `python3 System_Config/context_auto_summary.py --vault brain --week YYYY-Www` — publish the automatic hash-only weekly source-count overview.
-- `bash System_Config/install_context_cadence.sh` — install daily 07:00, Monday 08:00, and Friday 19:00 macOS jobs; use `--dry-run` to inspect them.
-- `python3 System_Config/context.py [--root ROOT] packet|validate|catalog|curate|handoff ...` — dispatches to the corresponding context command. Handoff imports one explicit Workspace Template project and thread.
-- `python3 System_Config/test_healthcheck_map.py` — fixture tests for the healthcheck's README `## File map` parser (heading bounds, token filtering, missing section).
+- `python3 bootstrap.py` — interactive, idempotent scaffold and provider configuration; `--check` is the read-only doctor.
+- `python3 System_Config/test_all.py` — every test suite. Run it and `python3 System_Config/healthcheck.py` before a PR; GitHub Actions runs `test_all.py` on each push and PR.
+- `python3 pipeline/run.py "<task>" /path/to/target/repo` — skill routing → coder → gates from `pipeline/gate-config.json` (eslint+playwright on an unspecialized fork) → human gate → draft PR. Contract: `pipeline/README.md`.
+- `python3 System_Config/specialize.py --preset <name>` — turn the template into one harness (roster, gates, skills).
+- Every other `System_Config/` script (`context*.py`, `memory_*.py`, `monday_init.py`, `install_context_cadence.sh`, …): usage and flags are in `System_Config/README.md` under "Scripts".
 
 ## Provider Contract
 
-Interactive bootstrap uses terminal checkbox-style prompts for Claude,
-Gemini, Codex, and Ollama, followed by comma-separated priority and optional
-per-provider model text fields. It stores the result in the ignored,
-mode-`600` `.agentic-light.conf`; the file is parsed as data, never sourced.
-Priority must be an exact ordering of enabled providers; malformed,
-duplicate, unknown, missing, or extra entries fail validation.
-`AGENTIC_LIGHT_PROVIDERS`, `AGENTIC_LIGHT_PRIORITY`, and
+`bootstrap.py` stores enabled providers, priority and optional models in the
+ignored, mode-`600` `.agentic-light.conf`, parsed as data and never sourced.
+Priority must be an exact ordering of enabled providers; anything else fails
+validation. `AGENTIC_LIGHT_PROVIDERS`, `AGENTIC_LIGHT_PRIORITY`, and
 `AGENTIC_LIGHT_MODEL_<PROVIDER>` override local values.
 
-Resolution selects the first enabled executable in priority order before
-launch. A provider that starts owns that task's result: no failure retry,
-queue, or scheduler exists. One pipeline task runs in the foreground per
-target repository. Legacy `AGENT_TYPE` priority and exported
-`AGENT_TYPE`/`CLAUDE` adapter variables remain for older scripts.
+Resolution picks the first enabled executable in priority order before
+launch. A provider that starts owns that task's result: no retry, queue, or
+scheduler. One pipeline task runs in the foreground per target repository.
+Legacy `AGENT_TYPE`/`CLAUDE` adapter variables remain for older scripts.
 
 Claude has wrapper-enforced file-tool, permission, time, and budget controls.
 Gemini runs with `--sandbox --approval-mode auto_edit --add-dir "$BRAIN"` (the
-`--add-dir` flag is required — `agy` silently ignores `cwd` for writes without it);
-Codex runs through
-`codex exec --sandbox workspace-write`. Ollama is inference-only and this
-write workflow fails fast with exit 64. Executed adapters have a wall-clock
-watchdog; only Claude has the wrapper's dollar budget flag.
-
-## Directory Map
-
-```
-Agentic_Light/
-├── CLAUDE.md
-├── ROADMAP.md
-├── GOVERNANCE.md (generated — see gen_governance.py)
-├── bootstrap.py
-├── .obsidian/{app,appearance,core-plugins,community-plugins,graph}.json
-├── Projects/_TEMPLATE/{BRIEF.md,README.md,spec.md,tasks.md,Plan.md,active/.gitkeep,archive/.gitkeep}
-├── System_Config/ (file-by-file map: `System_Config/README.md` → "File map")
-├── agents/
-│   └── architect.md · coder.md · creative-director.md · curator.md · eng-manager.md · qa.md · README.md
-├── skills/
-│   ├── skills.py
-│   ├── figma-* (12 dirs, from figma/mcp-server-guide) — code-connect, create-new-file,
-│   │   design-to-code, generate-design, generate-diagram, generate-library,
-│   │   implement-motion, swiftui, use, use-figjam, use-motion, use-slides
-│   ├── wcag-audit/ (vendored from 84emllc/claude-wcag-skill, MIT + W3C
-│   │   Document License — see skills/wcag-audit/NOTICE) — wcag-harness skill
-│   ├── vpat-authoring/ (authored in-repo) — wcag-harness skill, VPAT/ACR
-│   │   drafting + the vpat-lint gate's discipline
-│   ├── server-review/ (authored in-repo) — server-harness skill
-│   ├── react-doctor/, shadcn/ (vendored, no license metadata) — web-app skill
-│   ├── systematic-debugging/, managing-python-dependencies/ (vendored;
-│   │   managing-python-dependencies is Apache-2.0/Google — see its NOTICE)
-│   │   — cli-tool skills
-│   └── gcp-data-pipelines/, dbt-bigquery/, discovering-gcp-data-assets/
-│       (vendored, Apache-2.0/Google — see each dir's NOTICE) — data-pipeline
-│       skills
-├── microsite/{template.html, index.html, health.html, status.json, status.js, README.md,
-│   presets/{web-app,cli-tool,data-pipeline,design-harness,server-harness,wcag-harness}.html}
-├── brain/
-│   ├── CLAUDE.md · README.md
-│   ├── raw/README.md
-│   ├── wiki/index.md
-│   └── weekly_logs/{Weekly_Note_Template.md, "2026 Master Note.md", 2026/2026-W30.md}
-└── pipeline/
-    ├── run.py · test_pipeline.py · README.md · logs/.gitkeep · gate-config.json (generated by specialize.py, optional)
-    └── lib/{eslint_gate.py, playwright_gate.py, axe_gate.py, vpat_lint_gate.py, human_gate.py, pr_create.py}
-```
+`--add-dir` flag is required — `agy` silently ignores `cwd` for writes without
+it). Codex runs through `codex exec --sandbox workspace-write`. Ollama is
+inference-only and the write workflow fails fast with exit 64. Every executed
+adapter has a wall-clock watchdog; only Claude has a dollar budget flag.
 
 ## Cross-Platform Constraints
 
-- Python 3.9+ stdlib only — no third-party dependencies, no pip install
-  required. Do not use `match` statements or `X | Y` union type hints
-  (3.10+ only); `Path.is_relative_to` (3.9+) is fine.
-- Every script: `ROOT = Path(__file__).resolve().parent.parent` at the
-  top — relocatable, no hardcoded absolute paths.
-- `pathlib.Path` throughout; never manual `/`-string path joining.
-- UTF-8 everywhere: `encoding="utf-8"` on every `open()`/`subprocess`
-  call; `newline="\n"` on every write; reconfigure stdout/stderr to
-  UTF-8 at each entry point (Windows defaults to cp1252 when piped).
-- Atomic writes: `tempfile.mkstemp()` + `os.replace()` (not `os.rename`,
-  which fails on Windows if the destination exists).
-- Resolve external tools via `shutil.which()`, never a bare name in
-  `subprocess.run([...], shell=False)` — Windows npm/gh/claude/gemini/
-  codex are typically `.cmd` shims that need `PATHEXT` resolution first.
-- "Fail fast, fail loud" (bash's `set -euo pipefail`): every script's
-  `main()` returns a nonzero int on any hard failure, caught by
-  `sys.exit(main())`; unexpected exceptions propagate (a visible
-  traceback) rather than being caught-and-swallowed.
-- Windows has no execute bit / shebang dispatch — every script is
-  invoked as `python script.py`, never directly executed; `bootstrap.py`
-  no longer chmod's anything.
-- `python3` may not exist on Windows (or may be the Microsoft Store
-  stub) — Windows users should use `python` or `py -3`.
+`System_Config/test_encoding.py` enforces the encoding rules below.
 
-The Bash-to-Python port is complete (all 4 tiers). The 5 `test_context_*.sh`
-files under `System_Config/` (see `System_Config/README.md`'s File map) predate this port,
-test already-Python `context_*.py` modules, and are intentionally kept as
-bash test harnesses — not part of this port's scope. `skills/systematic-
-debugging/find-polluter.sh` is a vendored skill payload meant to run
-inside a target repo during a debugging session, not part of this
-workspace's own automation layer — also intentionally kept.
+- Python 3.9+ stdlib only — no third-party dependencies. No `match`
+  statements, `X | Y` type hints, or other 3.10+ APIs (`Path.hardlink_to`
+  included); `Path.is_relative_to` is fine.
+- Every script: `ROOT = Path(__file__).resolve().parent.parent` at the top —
+  relocatable, no hardcoded absolute paths; `pathlib.Path` throughout.
+- UTF-8 everywhere: `encoding="utf-8"` on every `open()`/`subprocess` call;
+  `newline="\n"` on every write; reconfigure stdout/stderr to UTF-8 inside
+  each `if __name__ == "__main__":` block, never inside `main()`.
+- Atomic writes: `tempfile.mkstemp()` + `os.replace()`.
+- Resolve external tools with `shutil.which()` — Windows npm/gh/claude/gemini/
+  codex are usually `.cmd` shims.
+- Fail fast, fail loud: `main()` returns nonzero on any hard failure, called
+  as `sys.exit(main())`; let unexpected exceptions surface as tracebacks.
+- Invoke every script as `python script.py`; Windows has no execute bit.
 
 ## The 4 Karpathy Agentic Coding Principles
 
@@ -150,17 +80,11 @@ workspace's own automation layer — also intentionally kept.
 
 ## Agent Roster
 
-| Agent | Scope |
-|---|---|
-| `architect` | Blueprints, schema, directory structure decisions |
-| `coder` | Implementation |
-| `creative-director` | Brand/visual/copy review |
-| `curator` | `brain/` knowledge base curation |
-| `eng-manager` | `Projects/` lifecycle, PR drafting |
-| `qa` | Test coverage, regression checks |
-
-`archivist` and `rally` are **excluded from this roster by design** — Agentic
-Light has no archival pipeline and no rally/broadcast agent; do not add them.
+Six roles live in `agents/*.md` (architect, coder, creative-director, curator,
+eng-manager, qa); scope and risk are rendered in `GOVERNANCE.md`, and the
+active set in `System_Config/agent-roster.json`. `archivist` and `rally` are
+**excluded by design** — Agentic Light has no archival pipeline and no
+rally/broadcast agent; do not add them.
 
 ## Creative director visual guidance
 
@@ -175,10 +99,7 @@ See `agents/creative-director.md` for script and verification boundaries.
 
 ## `.obsidian/` Is Shipped
 
-Unlike the parent workspace (which gitignores `.obsidian/`), Agentic Light
-ships `app.json`, `appearance.json`, `core-plugins.json`,
-`community-plugins.json`, `graph.json` directly. This is the only supported
-KB strategy here (no VS Code/Foam alternative), so committing vault config
-guarantees every clone opens with working core plugins and graph view with
-zero setup. `workspace.json`/`workspace-mobile.json` (per-machine session
-state) are intentionally omitted.
+Vault config (`app`, `appearance`, `core-plugins`, `community-plugins`,
+`graph` JSON) is committed so every clone opens in Obsidian with zero setup;
+per-machine `workspace*.json` stays ignored. Obsidian is optional — nothing in
+the pipeline depends on it.

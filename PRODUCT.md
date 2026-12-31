@@ -31,7 +31,7 @@ The product name is Agentic Light. The user requested a restrained Linefield-ins
 
 ## Evidence on Hand
 
-The repository contains the agent roster, skills, presets, generated status snapshot, and the separate `Projects/linefield` generative-background library. No testimonials, customer claims, or external proof should be invented.
+The repository contains the agent roster, skills, presets, generated status snapshot, and the microsite's own `field.js` background (inspired by the separate Linefield project, which lives outside this repo). No testimonials, customer claims, or external proof should be invented.
 
 ## Product Principles
 
