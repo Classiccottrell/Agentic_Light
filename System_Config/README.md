@@ -289,7 +289,9 @@ notify.py · .notify.env.example
   skill's own name tokens (frontmatter `name` or dir name), plus a bonus
   when the whole skill name appears in the task. Skills scoring below
   `MIN_SCORE` are dropped (only once `MIN_SCORE_SET`+ skills are scanned —
-  a tiny `skills-selected.json` fork routes any token hit); the rest sort by score descending, ties by dir
+  a tiny `skills-selected.json` fork routes any token hit), and so are
+  skills scoring under `RELATIVE_FLOOR` (40%) of the top match, which got
+  in on one shared word; the rest sort by score descending, ties by dir
   name — so `pipeline/run.py`'s first-N cap keeps the most relevant N.
   `--verbose` prints each match's score on stderr. A skill may declare an optional `requires:` frontmatter field
   (single-line, comma-separated, e.g. `requires: figma-mcp, some-tool`;
@@ -361,8 +363,9 @@ notify.py · .notify.env.example
 - **`test_all.py`** — runs every suite in one command and prints a
   PASS/FAIL/SKIP line per suite: each `System_Config/test_*.py` (not the
   `test_support.py` helper), each `System_Config/test_*.sh` (SKIP when `bash`
-  is not on PATH), `pipeline/test_pipeline.py`, and
-  `white_label_check.py --self-test`. Shows the last 30 lines of each failing
+  is not on PATH), `pipeline/test_pipeline.py`, and the `--self-test` mode of
+  every other `System_Config/*.py` that has one (`route_skill.py`,
+  `white_label_check.py`, `specialize.py` and the rest). Shows the last 30 lines of each failing
   suite and exits nonzero on any failure. `-k TEXT` runs only suites whose
   path contains `TEXT`. `.github/workflows/tests.yml` runs it on every push
   and pull request (Python 3.9 on ubuntu-24.04, 3.13 on ubuntu-latest and
@@ -611,7 +614,8 @@ notify.py · .notify.env.example
   `managing-python-dependencies` skills; `data-pipeline`: architect+coder+qa,
   no default gate, `gcp-data-pipelines`/`dbt-bigquery`/
   `discovering-gcp-data-assets` skills; `design-harness`:
-  architect+coder+creative-director+qa, playwright gate only, all skills,
+  architect+coder+creative-director+qa, playwright gate only, the 12
+  `figma-*` skills plus `shadcn`/`react-doctor`/`wcag-audit`,
   plus `"requires": ["figma-mcp"]`;
   `server-harness`: architect+coder+qa, no default gates, `server-review`
   skill; `wcag-harness`: architect+coder+creative-director+qa, playwright

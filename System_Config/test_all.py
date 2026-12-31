@@ -5,7 +5,8 @@ Runs, one at a time in a fixed order:
   - System_Config/test_*.py (test_support.py is a helper module, not a suite)
   - System_Config/test_*.sh (needs bash; SKIP when bash is not on PATH)
   - pipeline/test_pipeline.py
-  - System_Config/white_label_check.py --self-test
+  - every non-test System_Config script with a `--self-test` mode
+    (route_skill.py, white_label_check.py, specialize.py and the rest)
 
 Each suite runs as its own process with this repo as the working directory.
 Prints PASS/FAIL/SKIP per suite with its time, shows the tail of each failing
@@ -38,8 +39,11 @@ def _suites():
         suites.append((path, [bash, str(path)] if bash else None))
     suites.append((ROOT / "pipeline" / "test_pipeline.py",
                    [sys.executable, str(ROOT / "pipeline" / "test_pipeline.py")]))
-    suites.append((config_dir / "white_label_check.py",
-                   [sys.executable, str(config_dir / "white_label_check.py"), "--self-test"]))
+    for path in sorted(config_dir.glob("*.py")):
+        if path.name.startswith("test_") or path.name in HELPERS:
+            continue
+        if '"--self-test"' in path.read_text(encoding="utf-8"):
+            suites.append((path, [sys.executable, str(path), "--self-test"]))
     return suites
 
 
@@ -54,7 +58,7 @@ def main(argv=None):
         rel = path.relative_to(ROOT).as_posix()
         if args.pattern and args.pattern not in rel:
             continue
-        label = rel + (" --self-test" if path.name == "white_label_check.py" else "")
+        label = rel + (" --self-test" if cmd and cmd[-1] == "--self-test" else "")
         if cmd is None:
             results.append((label, "SKIP", 0.0, "bash not found"))
             continue

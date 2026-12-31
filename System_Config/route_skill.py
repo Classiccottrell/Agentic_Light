@@ -115,6 +115,9 @@ MIN_SCORE_SET = 4      # ... but only once this many skills are scanned: a
                        # token shared by all n skills always scores ln 2
                        # (< MIN_SCORE), so a tiny skills-selected.json fork
                        # (1-3 skills) would otherwise drop real matches
+RELATIVE_FLOOR = 0.4   # a match scoring under this share of the top match
+                       # rode in on one shared word ("data", "error") and is
+                       # dropped, so the match cap isn't filled with noise
 
 _TOKEN_SPLIT = re.compile(r'[^a-z0-9]+')
 
@@ -149,8 +152,9 @@ def tokens(text):
 
 
 def route_scored(task, skills_dir=None, verbose=False):
-    """[(skill_dir, score)] for skills scoring >= MIN_SCORE, sorted by score
-    descending, ties by dir name. Two passes: read every scanned skill's
+    """[(skill_dir, score)] for skills scoring >= MIN_SCORE and at least
+    RELATIVE_FLOOR of the top score, sorted by score descending, ties by dir
+    name. Two passes: read every scanned skill's
     frontmatter, then score against document frequencies computed over that
     (post-skills-selected.json) set."""
     skills_dir = Path(skills_dir) if skills_dir else DEFAULT_SKILLS_DIR
@@ -192,6 +196,9 @@ def route_scored(task, skills_dir=None, verbose=False):
             scored.append((smd, skill_dir, desc_lc, score))
 
     scored.sort(key=lambda r: (-r[3], r[1].name))
+    if scored:
+        floor = scored[0][3] * RELATIVE_FLOOR
+        scored = [r for r in scored if r[3] >= floor]
     if verbose:
         for smd, skill_dir, desc_lc, score in scored:
             print(f"[route_skill] {skill_dir}: score {score:.2f}", file=sys.stderr)
@@ -310,6 +317,24 @@ def self_test():
         scores = [s for _, s in scored]
         check("results sorted by score descending", scores == sorted(scores, reverse=True), scored)
         check("ranking is by relevance, not name", [p.name for p, _ in scored][:1] == ["zx-a11y"], scored)
+
+        # Relative floor: its own skill set, so the fixtures above don't
+        # change the scores. "debug" is the strong match; "chart" shares
+        # one word with the task, which clears MIN_SCORE but not the floor.
+        with tempfile.TemporaryDirectory() as ftmp:
+            ftmp = Path(ftmp)
+            for name, desc in (("zf-debug", "Finds root causes of failing tests and flaky builds."),
+                               ("zf-chart", "Draws charts for build dashboards."),
+                               ("zf-copy", "Writes interface copy."),
+                               ("zf-icons", "Picks icon sets.")):
+                (ftmp / name).mkdir()
+                (ftmp / name / "SKILL.md").write_text(
+                    f'---\nname: {name}\ndescription: "{desc}"\n---\n', encoding="utf-8")
+            floor_task = "debug failing tests and the build dashboard"
+            scored = route_scored(floor_task, ftmp)
+            out = [p.name for p, _ in scored]
+            check("strong match kept above the relative floor", out[:1] == ["zf-debug"], scored)
+            check("weak one-word match under the relative floor is dropped", "zf-chart" not in out, scored)
 
         check("stem folds plurals and -ing", tokens("models dependencies debugging css") == {"model", "dependency", "debug", "css"}, tokens("models dependencies debugging css"))
 

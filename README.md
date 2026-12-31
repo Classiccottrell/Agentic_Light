@@ -53,7 +53,7 @@ Presets (from `System_Config/presets.json`):
 | `web-app` | full team + eslint/playwright gates + react-doctor/shadcn skills |
 | `cli-tool` | coder+qa, no gates, systematic-debugging/managing-python-dependencies skills |
 | `data-pipeline` | architect+coder+qa, no default gate, gcp-data-pipelines/dbt-bigquery/discovering-gcp-data-assets skills |
-| `design-harness` | architect+coder+creative-director+qa, playwright gate, all skills (requires Figma MCP) |
+| `design-harness` | architect+coder+creative-director+qa, playwright gate, the 12 Figma skills + shadcn/react-doctor + wcag-audit (requires Figma MCP) |
 | `server-harness` | architect+coder+qa, no default gates, server-review skill |
 | `wcag-harness` | architect+coder+creative-director+qa, playwright+axe+vpat-lint gates, wcag-audit+vpat-authoring skills |
 
