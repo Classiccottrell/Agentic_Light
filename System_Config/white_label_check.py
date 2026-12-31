@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Audit a specialized fork after white-label pruning."""
 import argparse
+import ast
 import importlib.util
 import json
 import os
@@ -14,6 +15,33 @@ REAL_ROOT = Path(__file__).resolve().parent.parent
 GENERATORS = ["gen_governance.py", "gen_site.py", "gen_preset_pages.py"]
 RUNTIME_SCRIPTS = ["config.py", "brain_lock.py", "run_agent.py", "route_skill.py", "context_packet.py"]
 CONTEXT_SCRIPTS = ["context.py", "context_catalog.py", "context_curate.py", "context_validate.py", "log_session.py"]
+
+
+def _with_local_deps(names):
+    """Return `names` plus every System_Config module they import, transitively.
+
+    A clean fork must carry the modules its runtime scripts import, including
+    imports made inside functions. Deriving them keeps the fixture from
+    drifting when a script gains a new local import.
+    """
+    config_dir = REAL_ROOT / "System_Config"
+    local = {path.stem for path in config_dir.glob("*.py")}
+    seen, pending = [], list(names)
+    while pending:
+        name = pending.pop(0)
+        if name in seen:
+            continue
+        seen.append(name)
+        tree = ast.parse((config_dir / name).read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                modules = [alias.name.split(".")[0] for alias in node.names]
+            elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+                modules = [node.module.split(".")[0]]
+            else:
+                continue
+            pending.extend(f"{module}.py" for module in modules if module in local)
+    return seen
 
 
 def _check_generated_output(root):
@@ -187,10 +215,7 @@ def _build_clean_fork(tmp, fixture_name, preset_name, roles=None):
         (REAL_ROOT / "System_Config" / "agent-roster.schema.json").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
-    for name in RUNTIME_SCRIPTS:
-        (root / "System_Config" / name).write_text(
-            (REAL_ROOT / "System_Config" / name).read_text(encoding="utf-8"), encoding="utf-8")
-    for name in CONTEXT_SCRIPTS:
+    for name in _with_local_deps(RUNTIME_SCRIPTS + CONTEXT_SCRIPTS):
         (root / "System_Config" / name).write_text(
             (REAL_ROOT / "System_Config" / name).read_text(encoding="utf-8"), encoding="utf-8")
     # The real pipeline requires the coordination agreement at the target

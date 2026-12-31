@@ -34,3 +34,7 @@ System_Config/logs/brain.lock.d*
 System_Config/logs/log_session.pending*
 System_Config/logs/.log_session.pending*
 System_Config/logs/.brain-lock-notified-*
+
+# Python bytecode caches (tests and scripts create these)
+__pycache__/
+*.pyc
