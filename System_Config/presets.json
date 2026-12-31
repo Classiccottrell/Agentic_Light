@@ -18,10 +18,10 @@
     "skills": ["gcp-data-pipelines", "dbt-bigquery", "discovering-gcp-data-assets"]
   },
   "design-harness": {
-    "description": "architect+coder+creative-director+qa, playwright gate, all skills",
+    "description": "architect+coder+creative-director+qa, playwright gate, Figma + shadcn/react-doctor + wcag-audit skills",
     "roles": ["architect", "coder", "creative-director", "qa"],
     "gates": ["playwright"],
-    "skills": "*",
+    "skills": ["figma-code-connect", "figma-create-new-file", "figma-design-to-code", "figma-generate-design", "figma-generate-diagram", "figma-generate-library", "figma-implement-motion", "figma-swiftui", "figma-use", "figma-use-figjam", "figma-use-motion", "figma-use-slides", "shadcn", "react-doctor", "wcag-audit"],
     "requires": ["figma-mcp"],
     "role_notes": {
       "architect": "Review design-system/component structure — token hierarchy, reusable component boundaries, Figma-to-code mapping — per `figma-generate-library` (variables/variants/theming foundations) and `figma-code-connect` (component-to-snippet mapping), not general system architecture.",
